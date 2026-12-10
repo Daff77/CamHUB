@@ -52,6 +52,24 @@ class TestCamHubPTZService(unittest.TestCase):
             presets_file=self.presets_file
         )
 
+    def test_okam_ptz_uses_native_endpoint_and_profile(self):
+        camera = self.mock_config["cameras"][2]
+        camera.update(onvifHost="192.0.2.2", onvifPort="10080", onvifProfileToken="PROFILE_000")
+        with patch.object(self.service, "_is_port_listening", return_value=True), \
+                patch("core.ptz_service.urlopen") as urlopen:
+            response = urlopen.return_value.__enter__.return_value
+            response.status = 200
+            response.read.return_value = b""
+            self.assertTrue(self.service.move("okam-3", "left")[0])
+            self.assertTrue(self.service.stop("okam-3")[0])
+
+        move, stop = [call.args[0] for call in urlopen.call_args_list]
+        for request in (move, stop):
+            self.assertEqual(request.full_url, "http://192.0.2.2:10080/onvif/ptz_services")
+            self.assertIn(b"<tptz:ProfileToken>PROFILE_000</tptz:ProfileToken>", request.data)
+        self.assertIn(b"<tptz:ContinuousMove>", move.data)
+        self.assertIn(b"<tptz:Stop>", stop.data)
+
     def tearDown(self):
         # Stop any active timers
         with self.service.lock:

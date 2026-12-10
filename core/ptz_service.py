@@ -13,6 +13,8 @@ import logging
 import threading
 from xml.sax.saxutils import escape as xml_escape
 from urllib.request import Request, urlopen
+from urllib.parse import urlsplit
+from xml.etree import ElementTree
 from urllib.error import URLError, HTTPError
 
 logger = logging.getLogger("camhub.ptz")
@@ -139,9 +141,24 @@ class CamHubPTZService:
         except Exception as e:
             return False, str(e)
 
-    def _send_onvif_soap(self, port, action, body_xml, timeout=2.0):
+    def _send_onvif_soap(self, port, action, body_xml, timeout=2.0, *, camera=None):
         """Dispatches an ONVIF SOAP 1.2 command to the ONVIF PTZ service."""
         url = f"http://127.0.0.1:{port}/onvif/ptz_service"
+        if camera and camera.get("onvifHost"):
+            host = camera["onvifHost"]
+            path = camera.get("onvifPtzPath") or "/onvif/ptz_services"
+            try:
+                device_port = int(camera.get("onvifPort") or 80)
+                target = urlsplit(f"http://{host}:{device_port}{path}")
+                if target.hostname != host or target.port != device_port or not path.startswith("/") or target.query or target.fragment:
+                    return False, "Invalid ONVIF PTZ address"
+            except ValueError:
+                return False, "Invalid ONVIF PTZ address"
+            url = target.geturl()
+            profile = xml_escape(str(camera.get("onvifProfileToken") or "PROFILE_000"))
+            body_xml = body_xml.replace("<tptz:ProfileToken>Profile_1</tptz:ProfileToken>",
+                                        f"<tptz:ProfileToken>{profile}</tptz:ProfileToken>")
+            action = f"http://www.onvif.org/ver20/ptz/wsdl/{action}"
         envelope = f"""<?xml version="1.0" encoding="utf-8"?>
 <s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"
             xmlns:tt="http://www.onvif.org/ver10/schema"
@@ -161,9 +178,19 @@ class CamHubPTZService:
             req = Request(url, data=envelope, headers=headers, method="POST")
             with urlopen(req, timeout=timeout) as resp:
                 resp_bytes = resp.read()
+                if camera and camera.get("onvifHost") and resp_bytes:
+                    root = ElementTree.fromstring(resp_bytes)
+                    if root.find(".//{http://www.w3.org/2003/05/soap-envelope}Fault") is not None:
+                        return False, "ONVIF camera returned a SOAP fault"
                 return resp.status in (200, 204), resp_bytes.decode("utf-8", errors="ignore")
         except Exception as e:
             return False, str(e)
+
+    def _send_camera_onvif(self, camera, action, body):
+        port = camera.get("port")
+        if camera.get("onvifHost"):
+            return self._send_onvif_soap(port, action, body, camera=camera)
+        return self._send_onvif_soap(port, action, body)
 
     def move(self, camera_id, direction, speed=0.5, duration_ms=None, mode="continuous"):
         """
@@ -220,7 +247,7 @@ class CamHubPTZService:
 
             # Check if camera decoder natively supports REST PTZ endpoints
             # For diagonal commands or single axis:
-            if direction in ("up", "down", "left", "right"):
+            if direction in ("up", "down", "left", "right") and not cam.get("onvifHost"):
                 # Single axis: native REST endpoint
                 ok, msg = self._send_http_command(port, f"/api/ptz/{direction}")
                 success = ok
@@ -233,10 +260,12 @@ class CamHubPTZService:
       </tptz:Velocity>
       <tptz:Timeout>PT10S</tptz:Timeout>
     </tptz:ContinuousMove>"""
-                ok, resp = self._send_onvif_soap(port, "ContinuousMove", onvif_body)
+                ok, resp = self._send_camera_onvif(cam, "ContinuousMove", onvif_body)
                 if ok:
                     success = True
                     msg = "ONVIF ContinuousMove executed"
+                elif cam.get("onvifHost"):
+                    msg = resp
                 else:
                     # Fallback: execute primary axis REST
                     primary_dir = "up" if "up" in direction else ("down" if "down" in direction else ("left" if "left" in direction else "right"))
@@ -302,8 +331,8 @@ class CamHubPTZService:
             self.stats["total_commands"] += 1
             self.stats["last_command_time"] = time.time()
 
-        if port and self._is_port_listening(port):
-            ok, msg = self._send_http_command(port, "/api/ptz/stop")
+        if cam.get("onvifHost") or (port and self._is_port_listening(port)):
+            ok, msg = (False, "") if cam.get("onvifHost") else self._send_http_command(port, "/api/ptz/stop")
             if not ok:
                 # Try ONVIF Stop SOAP
                 onvif_stop = """<tptz:Stop>
@@ -311,7 +340,7 @@ class CamHubPTZService:
       <tptz:PanTilt>true</tptz:PanTilt>
       <tptz:Zoom>true</tptz:Zoom>
     </tptz:Stop>"""
-                ok, msg = self._send_onvif_soap(port, "Stop", onvif_stop)
+                ok, msg = self._send_camera_onvif(cam, "Stop", onvif_stop)
             return ok, msg
 
         return True, "PTZ motion state cleared"
@@ -344,7 +373,7 @@ class CamHubPTZService:
       </tptz:Velocity>
       <tptz:Timeout>PT1S</tptz:Timeout>
     </tptz:ContinuousMove>"""
-        ok, msg = self._send_onvif_soap(port, "ContinuousMove", zoom_soap)
+        ok, msg = self._send_camera_onvif(cam, "ContinuousMove", zoom_soap)
         return ok, msg or f"Zoom {action} initiated"
 
     def auxiliary(self, camera_id, command):
@@ -421,7 +450,9 @@ class CamHubPTZService:
       <tptz:PresetToken>{safe_token}</tptz:PresetToken>
     </tptz:GotoPreset>"""
 
-        ok, msg = self._send_onvif_soap(port, "GotoPreset", goto_soap)
+        ok, msg = self._send_camera_onvif(cam, "GotoPreset", goto_soap)
+        if cam.get("onvifHost") and not ok:
+            return False, msg
         return True, f"Navigating to {target.get('name', f'Preset {pid}')}"
 
     def preset_set(self, camera_id, preset_id, name=None):
@@ -464,7 +495,7 @@ class CamHubPTZService:
       <tptz:PresetName>{safe_name}</tptz:PresetName>
       <tptz:PresetToken>Preset_{pid}</tptz:PresetToken>
     </tptz:SetPreset>"""
-                self._send_onvif_soap(port, "SetPreset", set_soap)
+                self._send_camera_onvif(cam, "SetPreset", set_soap)
 
         return True, f"Saved preset {pid} ({target['name']})"
 
@@ -510,7 +541,7 @@ class CamHubPTZService:
             "supported": is_ptz_capable,
             "online": port_open,
             "port": port,
-            "ptzType": "motorized_onvif" if is_v380 else "hybrid_digital",
+            "ptzType": "motorized_onvif" if is_v380 or (cam and cam.get("onvifHost")) else "hybrid_digital",
             "isMoving": motion.get("is_moving", False),
             "currentDirection": motion.get("direction"),
             "speed": motion.get("speed", 0.5),
