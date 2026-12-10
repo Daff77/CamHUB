@@ -1750,6 +1750,14 @@ def create_camhub_handler(runtime: CamHubRuntime) -> Type[CamHubHandler]:
     return BoundCamHubHandler
 
 
+class CamHubHTTPServer(ThreadingHTTPServer):
+    def server_bind(self):
+        if os.name == "nt":
+            self.allow_reuse_address = False
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+
 def main():
     parser = argparse.ArgumentParser(description="CamHub Host Server & Camera Manager")
     parser.add_argument("--port", type=int, default=3000, help="Web server port (default: 3000)")
@@ -1757,7 +1765,7 @@ def main():
 
     rt = get_default_runtime()
     handler_cls = create_camhub_handler(rt)
-    server = ThreadingHTTPServer(("0.0.0.0", args.port), handler_cls)
+    server = CamHubHTTPServer(("0.0.0.0", args.port), handler_cls)
     server.daemon_threads = True
 
     print(f"[CAMHUB] Dashboard web server running on http://127.0.0.1:{args.port}", flush=True)
