@@ -83,6 +83,7 @@ class CameraHealthTracker:
         # Signal trackers
         self.consecutive_failures = 0
         self.consecutive_successes = 0
+        self.offline_alerted = False
         self.last_total_frames = -1
         self.last_frame_advance_time = now
         self.last_snapshot_hash = None
@@ -364,8 +365,9 @@ class CameraHealthTracker:
 class CameraHealthMonitor:
     """Non-blocking background manager for all camera health checks."""
 
-    def __init__(self, config_provider, global_thresholds: dict = None):
+    def __init__(self, config_provider, global_thresholds: dict = None, on_offline=None):
         self.config_provider = config_provider
+        self.on_offline = on_offline
         self.global_thresholds = dict(DEFAULT_THRESHOLDS)
         if global_thresholds:
             self.global_thresholds.update(global_thresholds)
@@ -439,8 +441,7 @@ class CameraHealthMonitor:
         # 1. Port Check
         port_open = is_port_listening(port, timeout=0.4)
         if not port_open:
-            with self.lock:
-                tracker.evaluate(None, None, False)
+            self._evaluate_camera(tracker, None, None, False)
             return
 
         # 2. HTTP Metrics fetch (non-blocking with timeout)
@@ -471,8 +472,31 @@ class CameraHealthMonitor:
                 except:
                     snapshot_bytes = None
 
+        self._evaluate_camera(tracker, metrics_data, snapshot_bytes, True)
+
+    def _evaluate_camera(self, tracker, metrics_data, snapshot_bytes, port_open):
         with self.lock:
-            tracker.evaluate(metrics_data, snapshot_bytes, True)
+            tracker.evaluate(metrics_data, snapshot_bytes, port_open)
+            if tracker.latest_checks["feedAlive"] or snapshot_bytes:
+                tracker.offline_alerted = False
+                return
+
+            reason = tracker.reason if tracker.state == CameraHealthState.OFFLINE else None
+            metrics = tracker.latest_metrics
+            if (
+                reason is None
+                and metrics_data is not None
+                and "totalSourceFrames" in metrics_data
+                and metrics["totalFrames"] == 0
+                and metrics["fps"] == 0
+                and metrics["frameAgeSeconds"] >= 3 * tracker.thresholds.get("frameFreshnessTimeoutSec", 4.5)
+            ):
+                reason = "Decoder is running, but the camera source is sending no frames."
+
+            if self.on_offline is None or not reason or tracker.offline_alerted:
+                return
+            tracker.offline_alerted = True
+        self.on_offline(tracker.camera_id, tracker.name, reason)
 
     def _run_loop(self):
         while self.running:

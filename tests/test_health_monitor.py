@@ -244,6 +244,34 @@ class TestSmartHealthMonitor(unittest.TestCase):
         self.assertIn("cam-2", summary["cameras"])
 
 
+
+
+
+class TestOfflineAlert(unittest.TestCase):
+    def test_no_frames_alerts_once_after_grace_period_and_rearms_on_recovery(self):
+        from unittest.mock import Mock, patch
+
+        alerts = Mock()
+        monitor = CameraHealthMonitor(lambda: {}, on_offline=alerts)
+        tracker = CameraHealthTracker("audit-cam", "Audit Camera", 8081)
+        started = tracker.last_frame_advance_time
+        no_frames = {"sourceFps": 0, "totalSourceFrames": 0}
+
+        def sample(offset, metrics):
+            with patch("core.health_monitor.time.time", return_value=started + offset):
+                monitor._evaluate_camera(tracker, metrics, None, True)
+
+        sample(1, no_frames)
+        alerts.assert_not_called()
+        sample(20, no_frames)
+        sample(21, no_frames)
+        alerts.assert_called_once_with(
+            "audit-cam", "Audit Camera", "Decoder is running, but the camera source is sending no frames."
+        )
+        sample(22, {"sourceFps": 10, "totalSourceFrames": 10})
+        sample(42, no_frames)
+        self.assertEqual(alerts.call_count, 2)
+
+
 if __name__ == "__main__":
     unittest.main()
-

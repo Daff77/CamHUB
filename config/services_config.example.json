@@ -1,4 +1,13 @@
 {
+  "notifications": {
+    "telegram": {
+      "enabled": false,
+      "botToken": "${CAMHUB_TELEGRAM_BOT_TOKEN:-}",
+      "chatId": "${CAMHUB_TELEGRAM_CHAT_ID:-}",
+      "timeoutSeconds": 3.0,
+      "maxRetries": 2
+    }
+  },
   "healthMonitor": {
     "pollIntervalSeconds": 3.0,
     "httpTimeoutSeconds": 1.5,

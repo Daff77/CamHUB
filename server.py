@@ -177,7 +177,8 @@ class CamHubRuntime:
             base_dir=self.base_dir,
             config_provider=self.config_provider,
         )
-        self.health_monitor = CameraHealthMonitor(self.config_provider)
+        self.notification_center = NotificationCenter(self.config_provider, base_dir=self.base_dir)
+        self.health_monitor = CameraHealthMonitor(self.config_provider, on_offline=self._notify_camera_offline)
         self.manager = AutoRecoveryManager(self.config_provider, health_monitor=self.health_monitor)
         self.storage_manager = CamHubStorageManager(self.config_provider, base_dir=self.base_dir)
         self.recording_manager = RecordingManager(
@@ -190,7 +191,6 @@ class CamHubRuntime:
             recording_manager=self.recording_manager,
             motion_service=self.motion_service,
         )
-        self.notification_center = NotificationCenter(self.config_provider, base_dir=self.base_dir)
         self.diagnostics_service = CamHubDiagnosticsService(
             self.config_provider,
             base_dir=self.base_dir,
@@ -204,6 +204,17 @@ class CamHubRuntime:
         self.ptz_service = CamHubPTZService(
             self.config_provider,
             presets_file=os.path.join(self.base_dir, "config", "ptz_presets.json"),
+        )
+
+    def _notify_camera_offline(self, camera_id, camera_name, reason):
+        self.notification_center.notify(
+            category="camera_offline",
+            camera_id=camera_id,
+            camera_name=camera_name,
+            severity="critical",
+            title=f"Camera '{camera_name}' is offline",
+            message=reason,
+            action_url=f"#cam-{camera_id}",
         )
 
     def _load_camera_overrides(self) -> dict:
@@ -278,6 +289,7 @@ class CamHubRuntime:
         self.storage_manager.start()
 
     def stop_background_services(self, shutdown_children: bool = True) -> None:
+        self.health_monitor.stop()
         self.notification_center.stop()
         self.storage_manager.stop()
         self.motion_service.stop()
@@ -285,7 +297,6 @@ class CamHubRuntime:
         if shutdown_children:
             self.manager.shutdown_all()
         self.manager.stop()
-        self.health_monitor.stop()
 
 
 _RUNTIME_LOCK = threading.Lock()

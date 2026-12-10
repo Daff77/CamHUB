@@ -288,6 +288,7 @@ class NotificationCenter:
                 "botToken": bot_token,
                 "chatId": chat_id,
                 "text": text,
+                "notificationId": notif["id"],
                 "timeout": tg_cfg.get("timeoutSeconds", 3.0),
                 "retries": tg_cfg.get("maxRetries", 2)
             })
@@ -324,18 +325,17 @@ class NotificationCenter:
                 "User-Agent": "CamHUB-Notifier/1.0"
             })
 
-            success = False
             for attempt in range(max_retries + 1):
                 try:
                     with urlopen(req, timeout=timeout) as resp:
                         if resp.status == 200:
-                            success = True
+                            print(f"[NOTIF] Telegram accepted alert {task['notificationId']}.", flush=True)
                             break
                 except (HTTPError, URLError, Exception) as e:
                     if attempt < max_retries:
                         time.sleep(1.5 * (attempt + 1))
                     else:
-                        logger.warning(f"[NOTIF] Failed to send Telegram alert after {max_retries + 1} attempts: {e}")
+                        logger.warning(f"[NOTIF] Failed to send Telegram alert after {max_retries + 1} attempts: {type(e).__name__}")
 
     def list_notifications(
         self,
