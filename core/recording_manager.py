@@ -695,6 +695,10 @@ class RecordingManager:
             item = self.index.get(segment_id)
             return dict(item) if item else None
 
+    def get_active_camera_ids(self) -> List[str]:
+        with self.lock:
+            return [cid for cid, s in self.active_sessions.items() if s.is_active()]
+
     def get_storage_status(self) -> dict:
         disk_stats = get_disk_space_stats(self.storage_dir)
         with self.lock:

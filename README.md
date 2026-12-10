@@ -92,7 +92,7 @@ Remove-Variable pass2, secure2, user2 -ErrorAction SilentlyContinue
 cd "C:\DaffaP\Project df\CamHUB"
 
 # Jalankan adapter RTSP-to-MJPEG untuk O-Kam Pro
-python core/okam_adapter.py --port 8082 --rtsp "rtsp://admin:Danendra07.@192.168.100.6:10554/tcp/av0_0"
+python core/okam_adapter.py --port 8082 --config config/services_config.json
 ```
 
 ### Step 2: Serve the Dashboard & Service Manager

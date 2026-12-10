@@ -603,10 +603,30 @@ class AuthManager:
                 origins.add(item.strip().rstrip("/").lower())
         return origins
 
-    def is_origin_allowed(self, origin: str, headers) -> bool:
+    def is_trusted_proxy_peer(self, client_ip: Optional[str] = None) -> bool:
+        """
+        Determine whether X-Forwarded-* headers may be trusted from this direct socket peer.
+        By default, only local reverse proxies (127.0.0.1 / ::1 / localhost) or explicitly listed
+        security.trustedProxyIps may supply X-Forwarded-For / X-Forwarded-Host / X-Forwarded-Proto.
+        """
+        cfg = self.config_provider() or {}
+        sec_cfg = cfg.get("security", {})
+        if not sec_cfg.get("trustProxyHeaders", True):
+            return False
+        if client_ip is None:
+            # Direct unit-test method invocation without a live socket peer
+            return True
+        peer = str(client_ip).strip().lower()
+        trusted_peers = {"127.0.0.1", "::1", "::ffff:127.0.0.1", "localhost"}
+        for extra in sec_cfg.get("trustedProxyIps", []):
+            if isinstance(extra, str) and extra.strip():
+                trusted_peers.add(extra.strip().lower())
+        return peer in trusted_peers
+
+    def is_origin_allowed(self, origin: str, headers, client_ip: Optional[str] = None) -> bool:
         """
         Validate Origin header against:
-          1. Same-origin Host (and X-Forwarded-Host when behind a reverse proxy)
+          1. Same-origin Host (and X-Forwarded-Host when behind a trusted reverse proxy)
           2. Explicitly configured security.allowedOrigins / CAMHUB_ALLOWED_ORIGINS
         Wildcard '*' is never trusted.
         """
@@ -621,8 +641,7 @@ class AuthManager:
             return True
 
         # Check same-origin against Host / X-Forwarded-Host
-        cfg = self.config_provider() or {}
-        trust_proxy = cfg.get("security", {}).get("trustProxyHeaders", True)
+        trust_proxy = self.is_trusted_proxy_peer(client_ip)
 
         candidate_hosts = set()
         host_hdr = (headers.get("Host") or "").strip().lower() if headers else ""

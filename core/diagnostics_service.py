@@ -16,6 +16,7 @@ import hashlib
 import re
 import shutil
 import logging
+import threading
 from datetime import datetime
 from typing import Dict, Any, List, Optional, Tuple
 
@@ -70,6 +71,13 @@ def sanitize_string(text: str) -> str:
     text = re.sub(r'(-p\s+)[^\s]+', r'\1[REDACTED]', text)
     # Mask Telegram bot tokens: 123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11 -> [BOT_TOKEN_REDACTED]
     text = re.sub(r'\b\d{8,11}:[A-Za-z0-9_-]{20,50}\b', '[BOT_TOKEN_REDACTED]', text)
+    # Mask URL query-string secrets (?botToken=..., &password=..., etc.)
+    text = re.sub(
+        r'([?&](?:password|passwd|pwd|secret|token|botToken|apiKey|api_key|bootstrapToken)=)[^&\s#"\']+',
+        r'\1[REDACTED]',
+        text,
+        flags=re.IGNORECASE,
+    )
     # Mask potential Bearer tokens
     text = re.sub(r'(Bearer\s+)[A-Za-z0-9_\-\.]{20,}', r'\1[REDACTED]', text, flags=re.IGNORECASE)
     return text
@@ -116,20 +124,26 @@ class CamHubDiagnosticsService:
 
         self.recent_logs: List[str] = []
         self._max_recent_logs = 500
-        self._lock = None
+        self._lock = threading.RLock()
+        self.log_event("CamHUB Diagnostics Service initialized (credential redactor active).", "INFO")
 
     def log_event(self, message: str, level: str = "INFO"):
         """Record a timestamped log event in the in-memory ring buffer."""
         timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         entry = f"[{timestamp}] [{level.upper()}] {sanitize_string(message)}"
-        self.recent_logs.append(entry)
-        if len(self.recent_logs) > self._max_recent_logs:
-            self.recent_logs.pop(0)
+        with self._lock:
+            self.recent_logs.append(entry)
+            if len(self.recent_logs) > self._max_recent_logs:
+                self.recent_logs.pop(0)
+
+    def get_recent_logs(self, limit: int = 80) -> List[str]:
+        with self._lock:
+            return list(self.recent_logs[-max(1, int(limit)):])
 
     def get_software_versions(self) -> Dict[str, Any]:
         """Query and return software environment versions."""
         versions = {
-            "app": "CamHUB 1.0.0",
+            "app": "CamHUB 2.3.0",
             "python": {
                 "version": sys.version.split()[0],
                 "full": sys.version,
@@ -238,7 +252,7 @@ class CamHubDiagnosticsService:
 
         return res
 
-    def check_ports(self) -> Dict[str, Any]:
+    def check_ports(self, dashboard_port: Optional[int] = None) -> Dict[str, Any]:
         """Perform TCP connection verification across dashboard, HTTP ports, and RTSP ports."""
         config = self.config_provider() or {}
         cameras = config.get("cameras", [])
@@ -248,10 +262,11 @@ class CamHubDiagnosticsService:
             "cameras": {}
         }
 
-        # Test Dashboard Port (typically 3000)
-        open_3000, rtt_3000, err_3000 = test_tcp_port("127.0.0.1", 3000, timeout=0.3)
+        # Test Dashboard Port (defaults to configured port or 3000)
+        dash_port = int(dashboard_port or config.get("dashboardPort") or 3000)
+        open_3000, rtt_3000, err_3000 = test_tcp_port("127.0.0.1", dash_port, timeout=0.3)
         ports_report["dashboard"] = {
-            "port": 3000,
+            "port": dash_port,
             "status": "OPEN" if open_3000 else "CLOSED",
             "latencyMs": rtt_3000,
             "error": err_3000
@@ -361,36 +376,50 @@ class CamHubDiagnosticsService:
         if self.supervisor_manager:
             try:
                 status = self.supervisor_manager.get_status()
+                seen_sup_ids = set()
                 for cid, s_info in status.get("services", {}).items():
+                    if not isinstance(s_info, dict):
+                        continue
+                    canonical_id = s_info.get("id") or cid
+                    if canonical_id in seen_sup_ids:
+                        continue
+                    seen_sup_ids.add(canonical_id)
+                    reason_msg = s_info.get("reason") or s_info.get("stateMessage") or ""
+                    restart_cnt = s_info.get("recentRestartCount", s_info.get("restartCount", 0))
                     if s_info.get("state") in ("FAILED", "STOPPED"):
                         errors_summary["offlineCameras"].append({
-                            "cameraId": cid,
+                            "cameraId": canonical_id,
                             "state": s_info.get("state"),
-                            "message": s_info.get("stateMessage"),
-                            "restartCount": s_info.get("restartCount")
+                            "message": reason_msg,
+                            "restartCount": restart_cnt
                         })
                     if s_info.get("circuitBreakerTripped"):
                         errors_summary["circuitBreakers"].append({
-                            "cameraId": cid,
-                            "restarts": s_info.get("restartCount"),
-                            "reason": s_info.get("stateMessage")
+                            "cameraId": canonical_id,
+                            "restarts": restart_cnt,
+                            "reason": reason_msg
                         })
             except Exception as e:
                 logger.error("Error inspecting supervisor status: %s", e)
 
-        # Check health failures
+        # Check health failures (supports both nested get_all_health()['cameras'] and flat mock dicts)
         if self.health_monitor:
             try:
-                health = self.health_monitor.get_all_health()
-                for cid, h in health.items():
+                health = self.health_monitor.get_all_health() or {}
+                cam_health_map = health.get("cameras") if isinstance(health.get("cameras"), dict) else health
+                for cid, h in cam_health_map.items():
+                    if not isinstance(h, dict):
+                        continue
                     if h.get("status") in ("OFFLINE", "DEGRADED"):
+                        metrics = h.get("metrics") if isinstance(h.get("metrics"), dict) else {}
+                        checks = h.get("checks") if isinstance(h.get("checks"), dict) else {}
                         errors_summary["healthFailures"].append({
                             "cameraId": cid,
                             "status": h.get("status"),
-                            "fps": h.get("fps"),
-                            "reason": h.get("failureReason"),
-                            "reconnectCount": h.get("reconnectCount"),
-                            "isFrozen": h.get("isFrozen")
+                            "fps": metrics.get("fps", h.get("fps", 0.0)),
+                            "reason": h.get("reason") or h.get("failureReason") or "",
+                            "reconnectCount": metrics.get("reconnectCount", h.get("reconnectCount", 0)),
+                            "isFrozen": bool(checks.get("streamFrozen", h.get("isFrozen", False)))
                         })
             except Exception as e:
                 logger.error("Error inspecting health status: %s", e)
@@ -398,9 +427,11 @@ class CamHubDiagnosticsService:
         # Check storage warnings
         if self.storage_manager:
             try:
-                st = self.storage_manager.get_storage_overview()
-                if st.get("health", {}).get("alertLevel") in ("WARNING", "CRITICAL", "EMERGENCY"):
-                    errors_summary["storageWarnings"].append(st["health"])
+                st = self.storage_manager.get_storage_overview() or {}
+                alerts_obj = st.get("alerts") if isinstance(st.get("alerts"), dict) else st.get("health", {})
+                alert_lvl = alerts_obj.get("level") or alerts_obj.get("alertLevel")
+                if alert_lvl in ("WARNING", "CRITICAL", "EMERGENCY"):
+                    errors_summary["storageWarnings"].append(alerts_obj)
             except Exception as e:
                 logger.error("Error inspecting storage status: %s", e)
 
@@ -466,17 +497,27 @@ class CamHubDiagnosticsService:
         ]
 
         supervisors = telemetry.get("supervisors", {}).get("services", {})
-        health_data = telemetry.get("health", {})
+        raw_health = telemetry.get("health", {})
+        health_data = raw_health.get("cameras") if isinstance(raw_health, dict) and isinstance(raw_health.get("cameras"), dict) else (raw_health if isinstance(raw_health, dict) else {})
         cam_ports = ports.get("cameras", {})
 
+        seen_rows = set()
         for cid, p_info in cam_ports.items():
-            cname = p_info.get("name", cid)
-            s_state = supervisors.get(cid, {}).get("state", "UNKNOWN")
-            h = health_data.get(cid, {})
+            canonical_cid = p_info.get("id", cid)
+            if canonical_cid in seen_rows:
+                continue
+            seen_rows.add(canonical_cid)
+            cname = p_info.get("name", canonical_cid)
+            s_state = supervisors.get(canonical_cid, supervisors.get(cid, {})).get("state", "UNKNOWN")
+            h = health_data.get(canonical_cid, health_data.get(cid, {}))
+            if not isinstance(h, dict):
+                h = {}
+            h_metrics = h.get("metrics") if isinstance(h.get("metrics"), dict) else {}
             h_state = h.get("status", "UNKNOWN")
-            fps = h.get("fps", 0.0)
-            latency = f"{h.get('latencyMs', 0)}ms" if h.get("latencyMs") else "N/A"
-            reconnects = h.get("reconnectCount", 0)
+            fps = h_metrics.get("fps", h.get("fps", 0.0))
+            lat_val = h_metrics.get("latencyMs", h.get("latencyMs"))
+            latency = f"{lat_val}ms" if lat_val else "N/A"
+            reconnects = h_metrics.get("reconnectCount", h.get("reconnectCount", 0))
 
             http_data = p_info.get('http') or {}
             rtsp_data = p_info.get('rtsp') or {}
@@ -484,7 +525,7 @@ class CamHubDiagnosticsService:
             rtsp_str = f"{rtsp_data.get('port', '-')} ({rtsp_data.get('status', '-')})" if rtsp_data else "N/A"
 
             lines.append(
-                f"| `{cid}` | {cname} | `{s_state}` | `{h_state}` | {fps} | {latency} | {reconnects} | {http_str} | {rtsp_str} |"
+                f"| `{canonical_cid}` | {cname} | `{s_state}` | `{h_state}` | {fps} | {latency} | {reconnects} | {http_str} | {rtsp_str} |"
             )
 
         lines.extend([
@@ -501,10 +542,12 @@ class CamHubDiagnosticsService:
             ])
         st_overview = telemetry.get("storage", {})
         if st_overview and "recordings" in st_overview:
+            alerts_info = st_overview.get("alerts") if isinstance(st_overview.get("alerts"), dict) else st_overview.get("health", {})
+            alert_level_str = alerts_info.get("level") or alerts_info.get("alertLevel") or "NORMAL"
             lines.extend([
                 f"- **Recordings Storage:** {st_overview['recordings'].get('totalMb', 0)} MB ({st_overview['recordings'].get('fileCount', 0)} files)",
                 f"- **Event Snapshots:** {st_overview['events'].get('totalMb', 0)} MB ({st_overview['events'].get('fileCount', 0)} snapshots)",
-                f"- **Storage Alert Level:** `{st_overview.get('health', {}).get('alertLevel', 'NORMAL')}`",
+                f"- **Storage Alert Level:** `{alert_level_str}`",
             ])
 
         lines.extend([
@@ -564,7 +607,7 @@ class CamHubDiagnosticsService:
             software, resources, ports, telemetry, errors
         )
 
-        recent_logs_text = "\n".join(self.recent_logs[-self._max_recent_logs:])
+        recent_logs_text = "\n".join(self.get_recent_logs(self._max_recent_logs))
 
         # 2. Prepare file dictionary to package
         files_to_pack = {

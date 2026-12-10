@@ -7,6 +7,7 @@ and full backward compatibility with legacy single-camera endpoints.
 
 import sys
 import time
+import queue
 import subprocess
 import threading
 import argparse
@@ -16,6 +17,14 @@ import re
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from collections import deque
 from urllib.parse import parse_qs, urlparse
+
+_ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _ROOT_DIR not in sys.path:
+    sys.path.insert(0, _ROOT_DIR)
+
+from core.env_config import load_dotenv_file, load_json_config_with_env
+
+load_dotenv_file(os.path.join(_ROOT_DIR, ".env"), override=False)
 
 
 def sanitize_rtsp_url(url: str) -> str:
@@ -497,9 +506,15 @@ class HttpHandler(BaseHTTPRequestHandler):
         pass
 
     def send_cors_headers(self):
-        self.send_header("Access-Control-Allow-Origin", "*")
+        origin = self.headers.get("Origin") if hasattr(self, "headers") and self.headers else None
+        if origin:
+            parsed_orig = urlparse(origin.strip().lower())
+            host_only = (parsed_orig.hostname or "").lower()
+            if parsed_orig.scheme in ("http", "https") and host_only in ("127.0.0.1", "localhost", "::1"):
+                self.send_header("Access-Control-Allow-Origin", origin)
+                self.send_header("Vary", "Origin")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "*")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
         self.send_header("ngrok-skip-browser-warning", "1")
 
     def do_OPTIONS(self):
@@ -679,20 +694,34 @@ class HttpHandler(BaseHTTPRequestHandler):
                 return
 
         client_alive = [True]
+        frame_queue = queue.Queue(maxsize=2)
 
         def on_frame(data):
             if not client_alive[0]:
                 return
+            if frame_queue.full():
+                try:
+                    frame_queue.get_nowait()
+                except queue.Empty:
+                    pass
             try:
-                self.wfile.write(data)
-                self.wfile.flush()
-            except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, OSError):
-                client_alive[0] = False
+                frame_queue.put_nowait(data)
+            except queue.Full:
+                pass
 
         worker.add_subscriber(on_frame)
         try:
             while client_alive[0] and worker.running:
-                time.sleep(0.2)
+                try:
+                    frame_chunk = frame_queue.get(timeout=0.25)
+                except queue.Empty:
+                    continue
+                try:
+                    self.wfile.write(frame_chunk)
+                    self.wfile.flush()
+                except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, OSError):
+                    client_alive[0] = False
+                    break
         except Exception:
             pass
         finally:
@@ -757,7 +786,7 @@ DEFAULT_OKAM_CAMERAS = [
     {
         "id": "okam_1",
         "name": "O-Kam 1 · Panoramic Main (Sensor Tetap)",
-        "rtspUrl": "rtsp://admin:Danendra07.@192.168.100.6:10554/tcp/av0_0",
+        "rtspUrl": os.environ.get("CAMHUB_OKAM_RTSP_1", "rtsp://192.168.100.6:10554/tcp/av0_0"),
         "rtspTransport": "tcp",
         "resolution": "1920x1080",
         "targetFps": 15.0,
@@ -766,7 +795,7 @@ DEFAULT_OKAM_CAMERAS = [
     {
         "id": "okam_2",
         "name": "O-Kam 2 · PTZ Motorik (Area Teras & Pintu)",
-        "rtspUrl": "rtsp://admin:Danendra07.@192.168.100.6:10555/tcp/av0_0",
+        "rtspUrl": os.environ.get("CAMHUB_OKAM_RTSP_2", "rtsp://192.168.100.6:10555/tcp/av0_0"),
         "rtspTransport": "tcp",
         "resolution": "1920x1080",
         "targetFps": 15.0,
@@ -775,7 +804,7 @@ DEFAULT_OKAM_CAMERAS = [
     {
         "id": "okam_3",
         "name": "O-Kam 3 · Sub-Stream Sensor (Wide Aux)",
-        "rtspUrl": "rtsp://admin:Danendra07.@192.168.100.6:10554/tcp/av0_1",
+        "rtspUrl": os.environ.get("CAMHUB_OKAM_RTSP_3", "rtsp://192.168.100.6:10554/tcp/av0_1"),
         "rtspTransport": "tcp",
         "resolution": "448x256",
         "targetFps": 15.0,
@@ -793,48 +822,47 @@ def create_manager_from_config(config_path: str = None) -> MultiCameraManager:
 
     if config_path and os.path.isfile(config_path):
         try:
-            with open(config_path, "r", encoding="utf-8") as f:
-                cfg = json.load(f)
-                for cam in cfg.get("cameras", []):
-                    if cam.get("type") == "okam" or str(cam.get("id", "")).startswith("okam"):
-                        if "lenses" in cam and isinstance(cam["lenses"], list):
-                            for idx, lens in enumerate(cam["lenses"]):
-                                lid = f"okam_{lens.get('id', idx + 1)}"
-                                rtsp_url = lens.get("rtspUrl", "")
-                                if not rtsp_url or rtsp_url in seen_rtsp:
-                                    continue
-                                seen_rtsp.add(rtsp_url)
-                                aliases = [f"okam-lens-{lens.get('id', idx + 1)}"]
-                                if idx == 0:
-                                    aliases.extend(["okam-3", "okam-1"])
-                                cameras_to_load.append({
-                                    "id": lid,
-                                    "name": f"{cam.get('name', 'O-Kam')} · {lens.get('name', f'Lens {idx+1}')}",
-                                    "rtspUrl": rtsp_url,
-                                    "rtspTransport": lens.get("rtspTransport", cam.get("rtspTransport", "tcp")),
-                                    "resolution": lens.get("resolution", "1920x1080"),
-                                    "targetFps": lens.get("targetFps", cam.get("targetFps", 15.0)),
-                                    "aliases": aliases
-                                })
-                        else:
-                            rtsp_url = cam.get("rtspUrl") or cam.get("rtsp")
-                            if not rtsp_url and "--rtsp" in cam.get("cmd", ""):
-                                cmd_str = cam.get("cmd", "")
-                                match = re.search(r'--rtsp\s+["\']?([^"\']+)["\']?', cmd_str)
-                                if match:
-                                    rtsp_url = match.group(1)
+            cfg = load_json_config_with_env(config_path, base_dir=_ROOT_DIR)
+            for cam in cfg.get("cameras", []):
+                if cam.get("type") == "okam" or str(cam.get("id", "")).startswith("okam"):
+                    if "lenses" in cam and isinstance(cam["lenses"], list):
+                        for idx, lens in enumerate(cam["lenses"]):
+                            lid = f"okam_{lens.get('id', idx + 1)}"
+                            rtsp_url = lens.get("rtspUrl", "")
+                            if not rtsp_url or rtsp_url in seen_rtsp:
+                                continue
+                            seen_rtsp.add(rtsp_url)
+                            aliases = [f"okam-lens-{lens.get('id', idx + 1)}"]
+                            if idx == 0:
+                                aliases.extend(["okam-3", "okam-1"])
+                            cameras_to_load.append({
+                                "id": lid,
+                                "name": f"{cam.get('name', 'O-Kam')} · {lens.get('name', f'Lens {idx+1}')}",
+                                "rtspUrl": rtsp_url,
+                                "rtspTransport": lens.get("rtspTransport", cam.get("rtspTransport", "tcp")),
+                                "resolution": lens.get("resolution", "1920x1080"),
+                                "targetFps": lens.get("targetFps", cam.get("targetFps", 15.0)),
+                                "aliases": aliases
+                            })
+                    else:
+                        rtsp_url = cam.get("rtspUrl") or cam.get("rtsp")
+                        if not rtsp_url and "--rtsp" in cam.get("cmd", ""):
+                            cmd_str = cam.get("cmd", "")
+                            match = re.search(r'--rtsp\s+["\']?([^"\']+)["\']?', cmd_str)
+                            if match:
+                                rtsp_url = match.group(1)
 
-                            if rtsp_url and rtsp_url not in seen_rtsp:
-                                seen_rtsp.add(rtsp_url)
-                                cameras_to_load.append({
-                                    "id": cam.get("id"),
-                                    "name": cam.get("name", cam.get("id")),
-                                    "rtspUrl": rtsp_url,
-                                    "rtspTransport": cam.get("rtspTransport", "tcp"),
-                                    "resolution": cam.get("resolution", "1920x1080"),
-                                    "targetFps": cam.get("targetFps", 15.0),
-                                    "aliases": cam.get("aliases", [])
-                                })
+                        if rtsp_url and rtsp_url not in seen_rtsp:
+                            seen_rtsp.add(rtsp_url)
+                            cameras_to_load.append({
+                                "id": cam.get("id"),
+                                "name": cam.get("name", cam.get("id")),
+                                "rtspUrl": rtsp_url,
+                                "rtspTransport": cam.get("rtspTransport", "tcp"),
+                                "resolution": cam.get("resolution", "1920x1080"),
+                                "targetFps": cam.get("targetFps", 15.0),
+                                "aliases": cam.get("aliases", [])
+                            })
         except Exception as e:
             print(f"[OKAM-ADAPTER] Warning reading config {config_path}: {e}", file=sys.stderr)
 
@@ -859,10 +887,16 @@ def create_manager_from_config(config_path: str = None) -> MultiCameraManager:
     return manager
 
 
-def run_server(rtsp_url: str = None, port: int = 8082, config_path: str = None, camera_id: str = "okam_1"):
-    """Starts the multi-camera HTTP adapter service."""
+def run_server(
+    rtsp_url: str = None,
+    port: int = 8082,
+    config_path: str = None,
+    camera_id: str = "okam_1",
+    host: str = None,
+):
+    """Starts the multi-camera HTTP adapter service bound strictly to localhost by default."""
+    bind_host = (host or os.environ.get("CAMHUB_ADAPTER_HOST") or "127.0.0.1").strip()
     if rtsp_url and not config_path:
-        # Legacy single-camera invocation mode
         manager = MultiCameraManager()
         manager.register_camera(
             camera_id=camera_id,
@@ -872,18 +906,16 @@ def run_server(rtsp_url: str = None, port: int = 8082, config_path: str = None, 
             aliases=["okam-3"] if camera_id != "okam-3" else []
         )
     else:
-        # Multi-camera mode
         manager = create_manager_from_config(config_path)
 
     manager.start_all()
 
-    # Set backward-compat class attributes
     first_worker = manager.get_worker(manager.default_id)
     HttpHandler.broker = first_worker
     HttpHandler.manager = manager
 
-    server = ThreadedServer(("0.0.0.0", port), HttpHandler, manager=manager)
-    print(f"[OKAM-ADAPTER] HTTP Server running on http://0.0.0.0:{port}", flush=True)
+    server = ThreadedServer((bind_host, port), HttpHandler, manager=manager)
+    print(f"[OKAM-ADAPTER] HTTP Server running on http://{bind_host}:{port}", flush=True)
     print(f"[OKAM-ADAPTER] Registered Cameras: {[w.camera_id for w in manager.workers.values()]}", flush=True)
     print(f"[OKAM-ADAPTER] Fleet API: http://127.0.0.1:{port}/api/cameras", flush=True)
     for cid in manager.workers.keys():
@@ -905,9 +937,10 @@ if __name__ == "__main__":
     parser.add_argument("--rtsp", default="", help="Single camera RTSP URL override")
     parser.add_argument("--id", default="okam_1", help="Camera ID when using single-camera override")
     parser.add_argument("--port", type=int, default=8082, help="HTTP Port")
+    parser.add_argument("--host", default=os.environ.get("CAMHUB_ADAPTER_HOST", "127.0.0.1"), help="Bind host (default: 127.0.0.1)")
     args = parser.parse_args()
 
     rtsp_override = args.rtsp if args.rtsp else None
     cfg_file = args.config if (not args.rtsp and os.path.isfile(args.config)) else None
 
-    run_server(rtsp_url=rtsp_override, port=args.port, config_path=cfg_file, camera_id=args.id)
+    run_server(rtsp_url=rtsp_override, port=args.port, config_path=cfg_file, camera_id=args.id, host=args.host)

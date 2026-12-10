@@ -49,9 +49,9 @@ class TestOkamMultiCamera(unittest.TestCase):
         )
 
     def test_sanitize_rtsp_url(self):
-        raw = "rtsp://admin:Danendra07.@192.168.100.6:10554/tcp/av0_0"
+        raw = "rtsp://admin:TestSecretPass99.@192.168.100.6:10554/tcp/av0_0"
         clean = sanitize_rtsp_url(raw)
-        self.assertNotIn("Danendra07.", clean)
+        self.assertNotIn("TestSecretPass99.", clean)
         self.assertIn("rtsp://admin:***@192.168.100.6:10554/tcp/av0_0", clean)
 
     def test_manager_registration_and_aliases(self):

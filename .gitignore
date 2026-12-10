@@ -2,6 +2,9 @@
 Thumbs.db
 .env
 .env.*
+!.env.example
+config/camera_overrides.json
+config/notification_overrides.json
 *.log
 __pycache__/
 *.pyc

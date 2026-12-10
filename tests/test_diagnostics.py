@@ -39,7 +39,7 @@ class TestDiagnosticsService(unittest.TestCase):
                     "name": "Camera 3 · O-Kam Pro",
                     "port": 8082,
                     "type": "okam",
-                    "cmd": "python adapter.py --rtsp rtsp://admin:Danendra07.@192.168.100.6:10554/live"
+                    "cmd": "python adapter.py --rtsp rtsp://admin:TestOkamSecret99.@192.168.100.6:10554/live"
                 }
             ],
             "notifications": {
@@ -61,9 +61,9 @@ class TestDiagnosticsService(unittest.TestCase):
 
     def test_sanitize_string(self):
         # 1. RTSP credentials
-        raw_url = "rtsp://admin:Danendra07.@192.168.100.6:10554/live"
+        raw_url = "rtsp://admin:TestOkamSecret99.@192.168.100.6:10554/live"
         s_url = sanitize_string(raw_url)
-        self.assertNotIn("Danendra07.", s_url)
+        self.assertNotIn("TestOkamSecret99.", s_url)
         self.assertEqual(s_url, "rtsp://admin:***@192.168.100.6:10554/live")
 
         # 2. CLI password flag
@@ -148,7 +148,7 @@ class TestDiagnosticsService(unittest.TestCase):
             for fname in names:
                 content = zf.read(fname).decode("utf-8")
                 self.assertNotIn("SecretPass123.", content, f"Leaked SecretPass123 in {fname}")
-                self.assertNotIn("Danendra07.", content, f"Leaked Danendra07. in {fname}")
+                self.assertNotIn("TestOkamSecret99.", content, f"Leaked TestOkamSecret99. in {fname}")
                 self.assertNotIn("ABCdefGHIjklMNOpqrSTUvwxYZ_extraSecretToken1234", content, f"Leaked bot token in {fname}")
 
     def test_bundle_creation_resilience_when_camera_offline(self):

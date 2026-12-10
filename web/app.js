@@ -10,6 +10,8 @@
   let isAuthenticated = false;
   let authSetupRequired = false;
   let recordingFilterCid = '';
+  let activeTabIndex = 0;
+  let editingCamId = null;
 
   // --- Core State & Camera Fleet Definition ---
   const cams = [
@@ -217,13 +219,27 @@
   let t0 = Date.now() - 4069e3;
 
   function escapeHtml(str) {
-    if (!str) return '';
+    if (str === null || str === undefined) return '';
     return String(str)
       .replace(/&/g, '&amp;')
       .replace(/</g, '&lt;')
       .replace(/>/g, '&gt;')
       .replace(/"/g, '&quot;')
       .replace(/'/g, '&#39;');
+  }
+
+  function sanitizeStreamUrl(url, fallback = '') {
+    if (!url || typeof url !== 'string') return fallback;
+    const trimmed = url.trim();
+    if (!trimmed || /[\s"'<>\\]/.test(trimmed)) return fallback;
+    if (trimmed.startsWith('/') && !trimmed.startsWith('//')) return trimmed;
+    try {
+      const parsed = new URL(trimmed, window.location.origin);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        return trimmed;
+      }
+    } catch (_) {}
+    return fallback;
   }
 
   function formatBytes(bytes) {
@@ -289,11 +305,34 @@
     authUsername = username || null;
     currentUserRole = authenticated && role === 'admin' ? 'admin' : 'viewer';
     document.body.dataset.role = currentUserRole;
+    if (currentUserRole !== 'admin' && ptzPanelOpen) {
+      ptzPanelOpen = false;
+      $('#ptz-panel')?.classList.add('hidden');
+    }
     const roleTxt = !isAuthenticated
       ? 'Sign in'
       : `${authUsername || currentUserRole} (${currentUserRole === 'admin' ? 'Admin' : 'Viewer'})`;
     if ($('#sbf-role')) $('#sbf-role').textContent = roleTxt;
     if ($('#dock-role-txt')) $('#dock-role-txt').textContent = currentUserRole === 'admin' ? 'Admin' : 'Viewer';
+  }
+
+  async function syncCameraFleetFromServer() {
+    if (!isAuthenticated) return;
+    try {
+      const res = await fetch('/api/cameras', { credentials: 'same-origin' });
+      if (!res.ok) return;
+      const data = await res.json();
+      (data.cameras || []).forEach((sc) => {
+        const local = cams.find((c) => c.id === sc.id);
+        if (local) {
+          if (sc.name) local.n = sc.name;
+          if (sc.ip) local.ip = sc.ip;
+          if (sc.uiStreamUrl && sanitizeStreamUrl(sc.uiStreamUrl)) {
+            local.streamUrl = sanitizeStreamUrl(sc.uiStreamUrl, local.streamUrl);
+          }
+        }
+      });
+    } catch (_) {}
   }
 
   function openAuthDialog() {
@@ -354,16 +393,18 @@
   }
 
   // Action button template
-  const A = (c, a, t, x = '') => `<button class="btn ${x}" data-act="${a}" data-cid="${c.id}">${t}</button>`;
-  const bar = (c, s) => `<div class="vbar"><span><i class="dot ${s[1]}"></i>${c.n}</span><em>${s[2]}</em></div>`;
+  const A = (c, a, t, x = '') => `<button class="btn ${x}" data-act="${escapeHtml(a)}" data-cid="${escapeHtml(c.id)}">${escapeHtml(t)}</button>`;
+  const bar = (c, s) => `<div class="vbar"><span><i class="dot ${s[1]}"></i>${escapeHtml(c.n)}</span><em>${escapeHtml(s[2])}</em></div>`;
   const msg = (c, id) => {
     const isOfflineDevice = c.id === 'v380-2';
+    const safeMsgId = escapeHtml(id || `msg-${c.id}`);
+    const safeIp = escapeHtml(c.ip || '');
     return `
-      <div id="${id || `msg-${c.id}`}" class="msg-box" style="display:none;">
+      <div id="${safeMsgId}" class="msg-box" style="display:none;">
         <svg class="ico nosig" style="width:36px;height:36px;opacity:.55;margin-bottom:8px;"><use href="#i-cam"/></svg>
-        <b>${isOfflineDevice ? 'Kamera Garasi Offline' : `Menghubungkan ke ${escapeHtml(c.n.split(',')[0])}`}</b>
-        <p>${isOfflineDevice ? `Perangkat ${c.ip} tidak merespon di jaringan lokal. Pastikan kabel daya terpasang dan kamera terhubung ke WiFi.` : `Menunggu aliran frame dari ${c.ip}. Sambungan otomatis mencoba ulang setiap beberapa detik.`}</p>
-        ${A(c, 'restart-cam', 'Sambungkan Ulang', 'sm')}
+        <b>${isOfflineDevice ? 'Kamera Garasi Offline' : `Menghubungkan ke ${escapeHtml(String(c.n || '').split(',')[0])}`}</b>
+        <p>${isOfflineDevice ? `Perangkat ${safeIp} tidak merespon di jaringan lokal. Pastikan kabel daya terpasang dan kamera terhubung ke WiFi.` : `Menunggu aliran frame dari ${safeIp}. Sambungan otomatis mencoba ulang setiap beberapa detik.`}</p>
+        ${A(c, 'restart-cam', 'Sambungkan Ulang', 'sm adm')}
       </div>
     `;
   };
@@ -437,20 +478,85 @@
   let activePresetId = 1;
   let ptzPresetsCache = {};
 
-  // Stream error handling with automatic reconnection
+  const BLANK_STREAM_PIXEL = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
+
+  // Stream lifecycle & error handling (prevents HTTP/1.1 6-socket exhaustion)
+  function detachStreamImg(img) {
+    if (!img) return;
+    if (img._retryTimer) {
+      clearTimeout(img._retryTimer);
+      img._retryTimer = null;
+    }
+    const cur = img.getAttribute('src');
+    if (cur && cur !== BLANK_STREAM_PIXEL) {
+      img.src = BLANK_STREAM_PIXEL;
+    }
+  }
+
+  function attachStreamImg(img, forceBust = false) {
+    if (!img || !isAuthenticated) return;
+    const base = img.dataset.streamSrc;
+    if (!base) return;
+    const currentSrc = img.getAttribute('src');
+    if (!currentSrc || currentSrc === BLANK_STREAM_PIXEL || forceBust) {
+      const cleanBase = base.split('?')[0];
+      img.src = `${cleanBase}?_r=${Date.now()}`;
+    }
+  }
+
+  function syncActiveStreams(forceBust = false, targetCid = null) {
+    if (!isAuthenticated || activeTabIndex !== 0) {
+      $$('img.mjpeg-stream').forEach(detachStreamImg);
+      return;
+    }
+    const isGrid = $('#layouts button[data-l="grid"]')?.getAttribute('aria-pressed') === 'true';
+    if (isGrid) {
+      $$('#stage img.mjpeg-stream').forEach(detachStreamImg);
+      $$('#cams img.mjpeg-stream').forEach((img) => {
+        const cid = img.dataset.cid;
+        if (!targetCid || cid === targetCid) {
+          attachStreamImg(img, forceBust);
+        }
+      });
+    } else {
+      $$('#cams img.mjpeg-stream').forEach(detachStreamImg);
+      $$('#stage img.mjpeg-stream').forEach((img) => {
+        const cid = img.dataset.cid;
+        if (!targetCid || cid === targetCid) {
+          attachStreamImg(img, forceBust);
+        }
+      });
+    }
+  }
+
+  function isBlankStreamSrc(src) {
+    return !src || src === BLANK_STREAM_PIXEL || src.startsWith('data:image/gif');
+  }
+
   window.handleStreamError = function(img, cid, msgId) {
     if (!img) return;
+    const curSrc = img.getAttribute('src') || '';
+    if (isBlankStreamSrc(curSrc)) {
+      return;
+    }
     img.style.display = 'none';
     const m = document.getElementById(msgId);
     if (m) m.style.display = 'flex';
 
+    // Never retry when logged out, on another tab, or inside a hidden container
+    if (!isAuthenticated || activeTabIndex !== 0 || img.closest('[hidden]')) {
+      return;
+    }
+
     if (!img._retryTimer) {
       img._retryTimer = setTimeout(() => {
         img._retryTimer = null;
+        if (!isAuthenticated || activeTabIndex !== 0 || img.closest('[hidden]')) return;
         const cam = cams.find((x) => x.id === cid);
-        if (cam && cam.running) {
-          const sep = cam.streamUrl.includes('?') ? '&' : '?';
-          img.src = `${cam.streamUrl}${sep}_r=${Date.now()}`;
+        if (cam && (cam.running || cam.s === 'healthy' || cam.s === 'recovering')) {
+          const base = img.dataset.streamSrc || cam.streamUrl;
+          const cleanBase = base.split('?')[0];
+          img.src = `${cleanBase}?_r=${Date.now()}`;
         }
       }, 3500);
     }
@@ -458,6 +564,11 @@
 
   window.handleStreamLoad = function(img, cid, msgId) {
     if (!img) return;
+    const curSrc = img.getAttribute('src') || '';
+    // Ignore the 1x1 blank GIF used to abort idle MJPEG sockets
+    if (isBlankStreamSrc(curSrc)) {
+      return;
+    }
     img.style.display = 'block';
     const m = document.getElementById(msgId);
     if (m) m.style.display = 'none';
@@ -523,22 +634,23 @@
     });
   }
 
-  const stats = (c) => `<div class="stats"><div><b>${c.fps.toFixed(1)} / 15</b><span>fps</span></div><div><b>${c.latencyMs} ms</b><span>latency</span></div><div><b class="ratio-val">${c.aspect}</b><span>ratio</span></div><div><b>${c.w}</b><span>web</span></div></div>`;
+  const stats = (c) => `<div class="stats"><div><b>${c.fps.toFixed(1)} / 15</b><span>fps</span></div><div><b>${c.latencyMs} ms</b><span>latency</span></div><div><b class="ratio-val">${escapeHtml(c.aspect)}</b><span>ratio</span></div><div><b>${c.w}</b><span>web</span></div></div>`;
   const acts = (c, f) => {
-    const ptzBtn = (c.id === 'v380-1' || c.id === 'okam-3' || c.id.startsWith('okam')) ? `<button class="btn sm${ptzPanelOpen ? ' primary' : ''}" data-act="toggle-ptz" title="Toggle PTZ Controller"><svg class="ico"><use href="#i-ptz"/></svg><span>PTZ</span></button>` : '';
+    const ptzBtn = (c.id === 'v380-1' || c.id === 'okam-3' || c.id.startsWith('okam')) ? `<button class="btn sm adm${ptzPanelOpen ? ' primary' : ''}" data-act="toggle-ptz" title="Toggle PTZ Controller"><svg class="ico"><use href="#i-ptz"/></svg><span>PTZ</span></button>` : '';
     return `<div class="acts">${ptzBtn}${A(c, 'record', c.recording ? 'Stop' : 'Record', 'sm rec adm')}${A(c, 'restart-cam', 'Reload', 'sm adm')}${A(c, c.running ? 'stop-cam' : 'start-cam', c.running ? 'Stop' : 'Start', 'sm adm')}${A(c, 'config', 'Configure', 'sm adm')}${f}</div>`;
   };
 
   const card = (c, i) => {
     const s = ST[c.s] || ST.degraded;
-    const isHealthy = c.s === 'healthy' || (c.checks && c.checks.feedAlive);
+    const isHealthy = isAuthenticated && (c.s === 'healthy' || (c.checks && c.checks.feedAlive));
     const fillCls = fitMode === 'cover' ? ' fill' : '';
     const isCam1 = c.id === 'v380-1';
     const lensCls = isCam1 && cam1GridLens !== 'all' ? ` lens-${cam1GridLens}` : '';
     const cardAspect = isCam1 && cam1GridLens === 'all' ? (c.aspectRatio || '16 / 27') : (c.aspectRatio || '16 / 9');
     const cardRatioVal = isCam1 && cam1GridLens === 'all' ? 0.5926 : (c.aspectVal || 1.7778);
     const cardRes = isCam1 && cam1GridLens !== 'all' ? '1920×1080 (16:9)' : (c.resolution || '1920×1080');
-    const cardStreamUrl = c.streamUrl;
+    const safeStreamUrl = sanitizeStreamUrl(c.streamUrl, `/proxy/stream/${c.id}`);
+    const safeCid = escapeHtml(c.id);
 
     const lensPill = isCam1 ? `
       <div style="display:flex;align-items:center;gap:8px;margin:8px 0 4px;">
@@ -554,16 +666,16 @@
 
     return `
       <article class="card cam">
-        <div class="video${fillCls}${lensCls}" id="feed-${c.id}" style="--cam-aspect: ${cardAspect}; --cam-ratio: ${cardRatioVal};">
+        <div class="video${fillCls}${lensCls}" id="feed-${safeCid}" style="--cam-aspect: ${cardAspect}; --cam-ratio: ${cardRatioVal};">
           ${bar(c, s)}
-          <img class="mjpeg-stream" id="stream-img-${c.id}" src="${cardStreamUrl}" alt="${escapeHtml(c.n)}" 
-            onerror="window.handleStreamError && window.handleStreamError(this, '${c.id}', 'msg-${c.id}');" 
-            onload="window.handleStreamLoad && window.handleStreamLoad(this, '${c.id}', 'msg-${c.id}');" 
+          <img class="mjpeg-stream" id="stream-img-${safeCid}" data-cid="${safeCid}" data-stream-src="${escapeHtml(safeStreamUrl)}" alt="${escapeHtml(c.n)}" 
+            onerror="window.handleStreamError && window.handleStreamError(this, '${safeCid}', 'msg-${safeCid}');" 
+            onload="window.handleStreamLoad && window.handleStreamLoad(this, '${safeCid}', 'msg-${safeCid}');" 
             style="${isHealthy ? 'display:block;' : 'display:none;'}">
           ${msg(c, `msg-${c.id}`)}
         </div>
         <div class="cmeta">
-          <div class="ip">${c.ip} · ${c.d} <span class="res-tag">${cardRes}</span></div>
+          <div class="ip">${escapeHtml(c.ip)} · ${escapeHtml(c.d)} <span class="res-tag">${escapeHtml(cardRes)}</span></div>
           ${lensPill}
           ${stats(c)}
           ${acts(c, `<button class="btn sm" data-focus="${i}">Focus</button>`)}
@@ -574,29 +686,32 @@
 
   const mini = (c, i) => {
     const s = ST[c.s] || ST.degraded;
-    const snapUrl = c.snapshotUrl || `/proxy/snapshot/${c.id}`;
+    const snapUrl = sanitizeStreamUrl(c.snapshotUrl || `/proxy/snapshot/${c.id}`, `/proxy/snapshot/${c.id}`);
     const isCam1 = c.id === 'v380-1';
     const thumbStyle = isCam1 ? 'position:absolute; inset:0; width:100% !important; height:100% !important; object-fit:cover !important; object-position:top center !important;' : 'position:absolute; inset:0; width:100% !important; height:100% !important; object-fit:cover !important; object-position:center !important;';
-    return `
-      <div class="video" style="aspect-ratio: 16 / 9; width: 100%; overflow: hidden; background: #0a0a0a;">
-        <div class="vbar">
-          <span><i class="dot ${s[1]}"></i>CAM ${p2(i + 1)}</span>
-          <em>${s[2]}</em>
-        </div>
-        <img src="${snapUrl}?t=${Date.now()}" alt="${escapeHtml(c.n)}" 
+    const imgMarkup = isAuthenticated ? `
+        <img class="thumb-snap" data-cid="${escapeHtml(c.id)}" data-snap-src="${escapeHtml(snapUrl)}" src="${escapeHtml(snapUrl)}?t=${Date.now()}" alt="${escapeHtml(c.n)}" 
           style="${thumbStyle}"
           onerror="this.style.display='none'; if(this.nextElementSibling) this.nextElementSibling.style.display='block';" 
           onload="this.style.display='block'; if(this.nextElementSibling) this.nextElementSibling.style.display='none';" />
         <svg class="ico nosig" style="width:30px;height:30px;opacity:.45;display:none;"><use href="#i-cam"/></svg>
+    ` : `<svg class="ico nosig" style="width:30px;height:30px;opacity:.45;"><use href="#i-cam"/></svg>`;
+    return `
+      <div class="video" style="aspect-ratio: 16 / 9; width: 100%; overflow: hidden; background: #0a0a0a;">
+        <div class="vbar">
+          <span><i class="dot ${s[1]}"></i>CAM ${p2(i + 1)}</span>
+          <em>${escapeHtml(s[2])}</em>
+        </div>
+        ${imgMarkup}
       </div>
       <div class="tl">
         <b>${escapeHtml(c.n)}</b>
-        <span class="${s[1]}"><i class="dot"></i>${s[0]}</span>
+        <span class="${s[1]}"><i class="dot"></i>${escapeHtml(s[0])}</span>
       </div>
     `;
   };
 
-  const thumb = (c, i, a, k) => `<button class="thumb" ${k}="${i}"${a === null ? '' : ` aria-pressed="${a}"`} aria-label="${c.n}, ${ST[c.s][0]}">${mini(c, i)}</button>`;
+  const thumb = (c, i, a, k) => `<button class="thumb" ${k}="${i}"${a === null ? '' : ` aria-pressed="${a}"`} aria-label="${escapeHtml(c.n)}, ${escapeHtml((ST[c.s] || ST.degraded)[0])}">${mini(c, i)}</button>`;
 
   // --- PTZ Controller Operations & Rendering ---
   function renderPTZController(c) {
@@ -702,11 +817,13 @@
       const res = await fetch('/api/ptz/move', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
         body: JSON.stringify({ id: cid, dir, speed, duration: durationMs, mode })
       });
-      const data = await res.json();
-      if (!data.success) {
-        toast(`PTZ Error: ${data.message || 'Failed'}`);
+      if (res.status === 401) { updatePtzBadge('Idle', false); return openAuthDialog(); }
+      const data = await res.json().catch(() => ({}));
+      if (res.status === 403 || !data.success) {
+        toast(`PTZ: ${data.error || data.message || 'Failed'}`);
         updatePtzBadge('Idle', false);
       }
     } catch (e) {
@@ -723,6 +840,7 @@
       await fetch('/api/ptz/stop', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
         body: JSON.stringify({ id: cid })
       });
     } catch (e) {
@@ -736,10 +854,12 @@
       const res = await fetch('/api/ptz/zoom', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
         body: JSON.stringify({ id: cid, action, speed })
       });
-      const data = await res.json();
-      toast(data.message || `Zoom ${action}`);
+      if (res.status === 401) return openAuthDialog();
+      const data = await res.json().catch(() => ({}));
+      toast(data.message || data.error || `Zoom ${action}`);
     } catch (e) {
       toast(`Zoom error: ${e.message}`);
     } finally {
@@ -754,14 +874,16 @@
       const res = await fetch('/api/ptz/preset', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
         body: JSON.stringify({ id: cid, action, preset: presetId, name })
       });
-      const data = await res.json();
+      if (res.status === 401) return openAuthDialog();
+      const data = await res.json().catch(() => ({}));
       if (data.success) {
         toast(data.message);
         if (data.presets) refreshPresetPills(data.presets);
       } else {
-        toast(`Preset: ${data.message}`);
+        toast(`Preset: ${data.error || data.message || 'Failed'}`);
       }
     } catch (e) {
       toast(`Preset error: ${e.message}`);
@@ -775,10 +897,12 @@
       const res = await fetch('/api/ptz/aux', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
         body: JSON.stringify({ id: cid, cmd })
       });
-      const data = await res.json();
-      toast(data.message || `Command ${cmd} sent`);
+      if (res.status === 401) return openAuthDialog();
+      const data = await res.json().catch(() => ({}));
+      toast(data.message || data.error || `Command ${cmd} sent`);
     } catch (e) {
       toast(`Aux error: ${e.message}`);
     }
@@ -919,13 +1043,15 @@
       };
     }
 
-    // Fetch initial presets from server
-    fetch(`/api/ptz/presets?id=${cid}`)
-      .then(r => r.json())
-      .then(d => {
-        if (d && d.presets) refreshPresetPills(d.presets);
-      })
-      .catch(() => {});
+    // Fetch initial presets from server only when authenticated and PTZ panel is open
+    if (isAuthenticated && ptzPanelOpen) {
+      fetch(`/api/ptz/presets?id=${encodeURIComponent(cid)}`, { credentials: 'same-origin' })
+        .then(r => (r.ok ? r.json() : null))
+        .then(d => {
+          if (d && d.presets) refreshPresetPills(d.presets);
+        })
+        .catch(() => {});
+    }
   }
 
   // --- Digital Zoom & Pan Stage Controller ---
@@ -1064,18 +1190,20 @@
 
   function renderSplitOtherCard(c, i) {
     const s = ST[c.s] || ST.degraded;
-    const isHealthy = c.s === 'healthy' || (c.checks && c.checks.feedAlive);
+    const isHealthy = isAuthenticated && (c.s === 'healthy' || (c.checks && c.checks.feedAlive));
     const fillCls = fitMode === 'cover' ? ' fill' : '';
     const isPTZCapable = c.id === 'v380-1' || c.id === 'okam-3' || c.id.startsWith('okam');
     const locText = c.d && c.d.toLowerCase().includes('port') ? `${c.ip} · ${c.d}` : `${c.ip} · ${c.d} · Port ${c.p}`;
+    const safeStreamUrl = sanitizeStreamUrl(c.streamUrl, `/proxy/stream/${c.id}`);
+    const safeCid = escapeHtml(c.id);
 
     return `
-      <article class="card cam split-other-card" id="card-${c.id}">
-        <div class="video${fillCls}" id="feed-${c.id}" data-focus="${i}" style="--cam-aspect: 16 / 9; --cam-ratio: 1.7778; aspect-ratio: 16 / 9; width: 100%; cursor: pointer;" title="Klik untuk fokus ke ${escapeHtml(c.n)}">
+      <article class="card cam split-other-card" id="card-${safeCid}">
+        <div class="video${fillCls}" id="feed-${safeCid}" data-focus="${i}" style="--cam-aspect: 16 / 9; --cam-ratio: 1.7778; aspect-ratio: 16 / 9; width: 100%; cursor: pointer;" title="Klik untuk fokus ke ${escapeHtml(c.n)}">
           ${bar(c, s)}
-          <img class="mjpeg-stream" id="stream-img-split-${c.id}" src="${c.streamUrl}" alt="${escapeHtml(c.n)}" 
-            onerror="window.handleStreamError && window.handleStreamError(this, '${c.id}', 'msg-split-${c.id}');" 
-            onload="window.handleStreamLoad && window.handleStreamLoad(this, '${c.id}', 'msg-split-${c.id}');" 
+          <img class="mjpeg-stream" id="stream-img-split-${safeCid}" data-cid="${safeCid}" data-stream-src="${escapeHtml(safeStreamUrl)}" alt="${escapeHtml(c.n)}" 
+            onerror="window.handleStreamError && window.handleStreamError(this, '${safeCid}', 'msg-split-${safeCid}');" 
+            onload="window.handleStreamLoad && window.handleStreamLoad(this, '${safeCid}', 'msg-split-${safeCid}');" 
             style="${isHealthy ? 'display:block;' : 'display:none;'}">
           ${msg(c, `msg-split-${c.id}`)}
         </div>
@@ -1083,10 +1211,10 @@
           <div class="mrow" style="margin-bottom:10px; gap:12px;">
             <div>
               <b class="nm" style="font-size:14.5px; line-height:1.2;">${escapeHtml(c.n)}</b>
-              <div class="ip" style="margin-top:4px;">${locText} <span class="res-tag">${c.resolution || '1920×1080 (16:9)'}</span></div>
+              <div class="ip" style="margin-top:4px;">${escapeHtml(locText)} <span class="res-tag">${escapeHtml(c.resolution || '1920×1080 (16:9)')}</span></div>
             </div>
             <div style="display:flex;gap:8px;align-items:center;">
-              ${isPTZCapable ? `<button class="btn sm" data-focus="${i}" title="Buka Kamera dan Kontroler PTZ"><svg class="ico"><use href="#i-ptz"/></svg><span>PTZ</span></button>` : ''}
+              ${isPTZCapable ? `<button class="btn sm adm" data-focus="${i}" title="Buka Kamera dan Kontroler PTZ"><svg class="ico"><use href="#i-ptz"/></svg><span>PTZ</span></button>` : ''}
               <button class="btn sm primary" data-focus="${i}" title="Tampilkan kamera ini sebagai fokus utama">
                 <svg class="ico"><use href="#i-live"/></svg><span>Fokus Kamera</span>
               </button>
@@ -1108,11 +1236,13 @@
   function live() {
     const c = cams[sel] || cams[0], s = ST[c.s] || ST.degraded;
     const stage = $('#stage');
-    const isHealthy = c.s === 'healthy' || (c.checks && c.checks.feedAlive);
+    const isHealthy = isAuthenticated && (c.s === 'healthy' || (c.checks && c.checks.feedAlive));
     const fillCls = fitMode === 'cover' ? ' fill' : '';
     const isCam1 = c.id === 'v380-1';
     const isOkam = c.id === 'okam-3' || c.id.startsWith('okam');
     const isSplit = (isCam1 && cam1LensMode === 'split') || (isOkam && okamLensMode === 'split');
+    const safeMainUrl = sanitizeStreamUrl(c.streamUrl, `/proxy/stream/${c.id}`);
+    const safeCid = escapeHtml(c.id);
 
     if (stage) {
       if (isSplit) {
@@ -1140,9 +1270,9 @@
               <div class="cam-split-card">
                 <div class="video lens-1${fillCls}" style="aspect-ratio:16/9;">
                   <div class="vbar"><span><i class="dot ${s[1]}"></i>Lensa 1 · Atas (Panoramic)</span><em>Live · 1920×1080</em></div>
-                  <img class="mjpeg-stream" src="${c.streamUrl}" alt="Lensa 1" 
-                    onerror="window.handleStreamError && window.handleStreamError(this, '${c.id}', 'msg-lens-1');" 
-                    onload="window.handleStreamLoad && window.handleStreamLoad(this, '${c.id}', 'msg-lens-1');">
+                  <img class="mjpeg-stream" data-cid="${safeCid}" data-stream-src="${escapeHtml(safeMainUrl)}" alt="Lensa 1" 
+                    onerror="window.handleStreamError && window.handleStreamError(this, '${safeCid}', 'msg-lens-1');" 
+                    onload="window.handleStreamLoad && window.handleStreamLoad(this, '${safeCid}', 'msg-lens-1');">
                   ${msg(c, 'msg-lens-1')}
                 </div>
                 <div class="cmeta" style="padding:10px 4px 2px;">
@@ -1156,9 +1286,9 @@
               <div class="cam-split-card">
                 <div class="video lens-2${fillCls}" style="aspect-ratio:16/9;">
                   <div class="vbar"><span><i class="dot ${s[1]}"></i>Lensa 2 · Tengah (Fixed Tele)</span><em>Live · 1920×1080</em></div>
-                  <img class="mjpeg-stream" src="${c.streamUrl}" alt="Lensa 2" 
-                    onerror="window.handleStreamError && window.handleStreamError(this, '${c.id}', 'msg-lens-2');" 
-                    onload="window.handleStreamLoad && window.handleStreamLoad(this, '${c.id}', 'msg-lens-2');">
+                  <img class="mjpeg-stream" data-cid="${safeCid}" data-stream-src="${escapeHtml(safeMainUrl)}" alt="Lensa 2" 
+                    onerror="window.handleStreamError && window.handleStreamError(this, '${safeCid}', 'msg-lens-2');" 
+                    onload="window.handleStreamLoad && window.handleStreamLoad(this, '${safeCid}', 'msg-lens-2');">
                   ${msg(c, 'msg-lens-2')}
                 </div>
                 <div class="cmeta" style="padding:10px 4px 2px;">
@@ -1172,16 +1302,16 @@
               <div class="cam-split-card">
                 <div class="video lens-3${fillCls}" style="aspect-ratio:16/9;">
                   <div class="vbar"><span><i class="dot ${s[1]}"></i>Lensa 3 · Bawah (PTZ Rotasi)</span><em>Live · 1920×1080</em></div>
-                  <img class="mjpeg-stream" src="${c.streamUrl}" alt="Lensa 3" 
-                    onerror="window.handleStreamError && window.handleStreamError(this, '${c.id}', 'msg-lens-3');" 
-                    onload="window.handleStreamLoad && window.handleStreamLoad(this, '${c.id}', 'msg-lens-3');">
+                  <img class="mjpeg-stream" data-cid="${safeCid}" data-stream-src="${escapeHtml(safeMainUrl)}" alt="Lensa 3" 
+                    onerror="window.handleStreamError && window.handleStreamError(this, '${safeCid}', 'msg-lens-3');" 
+                    onload="window.handleStreamLoad && window.handleStreamLoad(this, '${safeCid}', 'msg-lens-3');">
                   ${msg(c, 'msg-lens-3')}
                 </div>
                 <div class="cmeta" style="padding:10px 4px 2px;">
                   <div class="mrow">
                     <b>Lensa 3 · PTZ Rotasi (Bawah)</b>
                     <div style="display:flex;gap:6px;">
-                      <button class="btn sm primary" data-open-ptz="v380-1"><svg class="ico"><use href="#i-ptz"/></svg> <span>PTZ</span></button>
+                      <button class="btn sm primary adm" data-open-ptz="v380-1"><svg class="ico"><use href="#i-ptz"/></svg> <span>PTZ</span></button>
                       <button class="btn sm" data-switch-lens="3">Perbesar Lensa 3</button>
                     </div>
                   </div>
@@ -1192,7 +1322,7 @@
           `;
         } else {
           // O-Kam Pro Multi-Camera Three Screens Mode (3 Independent Streams)
-          if (!ptzPanelOpen) ptzPanelOpen = true;
+          if (!ptzPanelOpen && currentUserRole === 'admin') ptzPanelOpen = true;
           splitHeaderHtml = `
             <div class="lens-bar">
               <span class="lens-bar-label">Mode Tampilan O-Kam Pro (3 Kamera Independen):</span>
@@ -1200,7 +1330,7 @@
                 <button class="btn sm" data-okam-focus-lens="1" aria-pressed="false">O-Kam 1 · Panoramic</button>
                 <button class="btn sm" data-okam-focus-lens="2" aria-pressed="false">O-Kam 2 · PTZ Motorik</button>
                 <button class="btn sm" data-okam-focus-lens="3" aria-pressed="false">O-Kam 3 · Sub-Stream</button>
-                <button class="btn sm" data-okam-focus-lens="split" aria-pressed="true" style="color:var(--text);font-weight:700;">
+                <button class="btn sm" data-okam-focus-lens="split" aria-pressed="true">
                   <svg class="ico" style="width:14px;height:14px;margin-right:4px;"><use href="#i-grid"/></svg>
                   Three Screens (3 Kamera Sinkron)
                 </button>
@@ -1216,7 +1346,7 @@
                     <span><i class="dot ${s[1]}"></i>O-Kam 1 · Panoramic Main (Sensor Tetap · Port 10554)</span>
                     <em>Live · 1920×1080</em>
                   </div>
-                  <img class="mjpeg-stream" src="/api/cameras/okam_1/stream.mjpg" alt="O-Kam 1 Panoramic" 
+                  <img class="mjpeg-stream" data-cid="okam_1" data-stream-src="/api/cameras/okam_1/stream.mjpg" alt="O-Kam 1 Panoramic" 
                     onerror="window.handleStreamError && window.handleStreamError(this, 'okam_1', 'msg-okam-1');" 
                     onload="window.handleStreamLoad && window.handleStreamLoad(this, 'okam_1', 'msg-okam-1');">
                   ${msg({id: 'okam_1', ip: c.ip, n: 'O-Kam 1 · Panoramic'}, 'msg-okam-1')}
@@ -1235,11 +1365,11 @@
               <!-- O-Kam 2: PTZ Motorik (10555/tcp/av0_0) -->
               <div class="okam-screen-card is-active-ptz">
                 <div class="video${fillCls}" style="aspect-ratio:16/9;">
-                  <div class="vbar" style="background:rgba(0, 229, 255, 0.15); border-bottom:1px solid rgba(0, 229, 255, 0.35);">
-                    <span><i class="dot" style="background:#00e5ff;box-shadow:0 0 8px #00e5ff;"></i>O-Kam 2 · PTZ Motorik (Area Teras & Pintu · Port 10555)</span>
-                    <em style="color:#00e5ff;font-weight:700;">Live PTZ · 1920×1080</em>
+                  <div class="vbar">
+                    <span><i class="dot good-t"></i>O-Kam 2 · PTZ Motorik (Area Teras &amp; Pintu · Port 10555)</span>
+                    <em>Live PTZ · 1920×1080</em>
                   </div>
-                  <img class="mjpeg-stream" src="/api/cameras/okam_2/stream.mjpg" alt="O-Kam 2 PTZ" 
+                  <img class="mjpeg-stream" data-cid="okam_2" data-stream-src="/api/cameras/okam_2/stream.mjpg" alt="O-Kam 2 PTZ" 
                     onerror="window.handleStreamError && window.handleStreamError(this, 'okam_2', 'msg-okam-2');" 
                     onload="window.handleStreamLoad && window.handleStreamLoad(this, 'okam_2', 'msg-okam-2');">
                   ${msg({id: 'okam_2', ip: c.ip, n: 'O-Kam 2 · PTZ Motorik'}, 'msg-okam-2')}
@@ -1247,11 +1377,11 @@
                 <div class="cmeta" style="padding:12px 14px 10px;">
                   <div class="mrow">
                     <div>
-                      <b style="font-size:14px;color:#00e5ff;">O-Kam 2 · Sensor Motorik PTZ (Teras, Pintu & Parkir)</b>
+                      <b style="font-size:14px;" class="good-t">O-Kam 2 · Sensor Motorik PTZ (Teras, Pintu &amp; Parkir)</b>
                       <div class="ip" style="font-size:12px;margin-top:2px;">RTSP Port 10555 (/tcp/av0_0) · 1920×1080 · Terhubung ke Kontroler PTZ</div>
                     </div>
                     <div style="display:flex;gap:6px;">
-                      <button class="btn sm primary" data-open-ptz="okam_2" style="background:rgba(0, 229, 255, 0.2);border-color:#00e5ff;color:#00e5ff;"><svg class="ico"><use href="#i-ptz"/></svg> <span>Kontrol PTZ</span></button>
+                      <button class="btn sm primary adm" data-open-ptz="okam_2"><svg class="ico"><use href="#i-ptz"/></svg> <span>Kontrol PTZ</span></button>
                       <button class="btn sm" data-okam-switch-lens="2" title="Fokus ke O-Kam 2">Fokus O-Kam 2</button>
                     </div>
                   </div>
@@ -1265,7 +1395,7 @@
                     <span><i class="dot ${s[1]}"></i>O-Kam 3 · Sub-Stream Sensor (Wide Aux · Port 10554)</span>
                     <em>Live · 448×256</em>
                   </div>
-                  <img class="mjpeg-stream" src="/api/cameras/okam_3/stream.mjpg" alt="O-Kam 3 Sub-Stream" 
+                  <img class="mjpeg-stream" data-cid="okam_3" data-stream-src="/api/cameras/okam_3/stream.mjpg" alt="O-Kam 3 Sub-Stream" 
                     onerror="window.handleStreamError && window.handleStreamError(this, 'okam_3', 'msg-okam-3');" 
                     onload="window.handleStreamLoad && window.handleStreamLoad(this, 'okam_3', 'msg-okam-3');">
                   ${msg({id: 'okam_3', ip: c.ip, n: 'O-Kam 3 · Sub-Stream Sensor'}, 'msg-okam-3')}
@@ -1293,18 +1423,18 @@
               <div class="mrow">
                 <div>
                   <b class="nm">${escapeHtml(c.n)} (3 Kamera Aktif Simultan)</b>
-                  <div class="ip">${c.ip} · ${c.d} · Port ${c.p} <span class="res-tag">3 Stream Independen</span></div>
+                  <div class="ip">${escapeHtml(c.ip)} · ${escapeHtml(c.d)} · Port ${escapeHtml(c.p)} <span class="res-tag">3 Stream Independen</span></div>
                 </div>
                 ${acts(c, '')}
               </div>
               ${stats(c)}
               <div class="signal-checks">
-                <div class="signal-check"><i class="dot ${c.checks.portListening ? 'good-t' : 'bad-t'}"></i>Port :${c.p}</div>
+                <div class="signal-check"><i class="dot ${c.checks.portListening ? 'good-t' : 'bad-t'}"></i>Port :${escapeHtml(c.p)}</div>
                 <div class="signal-check"><i class="dot ${c.checks.feedAlive ? 'good-t' : 'warn-t'}"></i>Feed Stream</div>
                 <div class="signal-check"><i class="dot ${!c.checks.streamFrozen ? 'good-t' : 'bad-t'}"></i>Freeze Detector</div>
                 <div class="signal-check"><i class="dot ${c.checks.fpsAdequate ? 'good-t' : 'warn-t'}"></i>FPS Quality</div>
               </div>
-              ${c.circuitBreakerTripped ? `<div class="alert" style="margin-top:10px;"><svg class="ico"><use href="#i-warn"/></svg><p><b>Circuit Breaker Tripped</b><span>Camera exceeded restart limits. <button class="btn sm adm" data-act="reset-cb" data-cid="${c.id}" style="margin-left:8px;">Reset Breaker</button></span></p></div>` : ''}
+              ${c.circuitBreakerTripped ? `<div class="alert" style="margin-top:10px;"><svg class="ico"><use href="#i-warn"/></svg><p><b>Circuit Breaker Tripped</b><span>Camera exceeded restart limits. <button class="btn sm adm" data-act="reset-cb" data-cid="${safeCid}" style="margin-left:8px;">Reset Breaker</button></span></p></div>` : ''}
             </div>
           </div>
           <section class="split-fleet-section">
@@ -1328,7 +1458,6 @@
         const stageRatioVal = isCam1 && cam1LensMode !== 'all' ? 1.7778 : (c.aspectVal || 1.7778);
         const stageRes = isCam1 && cam1LensMode !== 'all' ? '1920×1080 (16:9)' : (c.resolution || '1920×1080');
         const lensTitle = isCam1 && cam1LensMode === '1' ? 'Camera 1 · Lensa 1 (Atas - Panoramic)' : (isCam1 && cam1LensMode === '2' ? 'Camera 1 · Lensa 2 (Tengah - Fixed Tele)' : (isCam1 && cam1LensMode === '3' ? 'Camera 1 · Lensa 3 (Bawah - PTZ Rotasi)' : c.n));
-        const stageStreamUrl = c.streamUrl;
 
         const lensBar = isCam1 ? `
           <div class="lens-bar">
@@ -1360,19 +1489,19 @@
               ${bar(c, s)}
               <div class="video-viewport" id="video-viewport" title="Scroll untuk Zoom · Drag untuk Pan · Double-click untuk Reset/Toggle">
                 <div class="video-zoom-stage" id="video-zoom-stage">
-                  <img class="mjpeg-stream" id="stream-img-main" src="${stageStreamUrl}" alt="${escapeHtml(c.n)}" 
-                    onerror="window.handleStreamError && window.handleStreamError(this, '${c.id}', 'msg-main');" 
-                    onload="window.handleStreamLoad && window.handleStreamLoad(this, '${c.id}', 'msg-main');"
+                  <img class="mjpeg-stream" id="stream-img-main" data-cid="${safeCid}" data-stream-src="${escapeHtml(safeMainUrl)}" alt="${escapeHtml(c.n)}" 
+                    onerror="window.handleStreamError && window.handleStreamError(this, '${safeCid}', 'msg-main');" 
+                    onload="window.handleStreamLoad && window.handleStreamLoad(this, '${safeCid}', 'msg-main');"
                     style="${isHealthy ? 'display:block;' : 'display:none;'}">
                   ${msg(c, 'msg-main')}
                 </div>
               </div>
               <div class="vfoot">
                 <span class="ts"></span>
-                <span class="res-tag">${stageRes}</span>
+                <span class="res-tag">${escapeHtml(stageRes)}</span>
                 <div class="zoom">
                   ${(isCam1 || isOkam) ? `
-                  <button class="btn ptz-toggle-btn${ptzPanelOpen ? ' active' : ''}" id="btn-toggle-ptz" title="Toggle PTZ Tactical Controller">
+                  <button class="btn ptz-toggle-btn adm${ptzPanelOpen ? ' active' : ''}" id="btn-toggle-ptz" title="Toggle PTZ Tactical Controller">
                     <svg class="ico"><use href="#i-ptz"/></svg><span>PTZ</span>
                   </button>
                   ` : ''}
@@ -1388,18 +1517,18 @@
               <div class="mrow">
                 <div>
                   <b class="nm">${escapeHtml(lensTitle)}</b>
-                  <div class="ip">${c.ip} · ${c.d} · Port ${c.p} <span class="res-tag">${stageRes}</span></div>
+                  <div class="ip">${escapeHtml(c.ip)} · ${escapeHtml(c.d)} · Port ${escapeHtml(c.p)} <span class="res-tag">${escapeHtml(stageRes)}</span></div>
                 </div>
                 ${acts(c, '')}
               </div>
               ${stats(c)}
               <div class="signal-checks">
-                <div class="signal-check"><i class="dot ${c.checks.portListening ? 'good-t' : 'bad-t'}"></i>Port :${c.p}</div>
+                <div class="signal-check"><i class="dot ${c.checks.portListening ? 'good-t' : 'bad-t'}"></i>Port :${escapeHtml(c.p)}</div>
                 <div class="signal-check"><i class="dot ${c.checks.feedAlive ? 'good-t' : 'warn-t'}"></i>Feed Stream</div>
                 <div class="signal-check"><i class="dot ${!c.checks.streamFrozen ? 'good-t' : 'bad-t'}"></i>Freeze Detector</div>
                 <div class="signal-check"><i class="dot ${c.checks.fpsAdequate ? 'good-t' : 'warn-t'}"></i>FPS Quality</div>
               </div>
-              ${c.circuitBreakerTripped ? `<div class="alert" style="margin-top:10px;"><svg class="ico"><use href="#i-warn"/></svg><p><b>Circuit Breaker Tripped</b><span>Camera exceeded restart limits. <button class="btn sm adm" data-act="reset-cb" data-cid="${c.id}" style="margin-left:8px;">Reset Breaker</button></span></p></div>` : ''}
+              ${c.circuitBreakerTripped ? `<div class="alert" style="margin-top:10px;"><svg class="ico"><use href="#i-warn"/></svg><p><b>Circuit Breaker Tripped</b><span>Camera exceeded restart limits. <button class="btn sm adm" data-act="reset-cb" data-cid="${safeCid}" style="margin-left:8px;">Reset Breaker</button></span></p></div>` : ''}
             </div>
           </div>
           <div class="side">
@@ -1412,7 +1541,7 @@
     const camsGrid = $('#cams');
     if (camsGrid) camsGrid.innerHTML = cams.map(card).join('');
 
-    // Ensure layout visibility is strictly synchronized
+    // Ensure layout visibility and active stream sockets are strictly synchronized
     const isGrid = $('#layouts button[data-l="grid"]')?.getAttribute('aria-pressed') === 'true';
     layout(isGrid ? 'grid' : 'focus');
 
@@ -1425,65 +1554,74 @@
   }
 
   function refreshImgSrc(img, baseUrl) {
-    if (!img || !baseUrl) return;
+    if (!img || !baseUrl || !isAuthenticated) return;
     const cleanBase = baseUrl.split('?')[0];
     img.src = `${cleanBase}?_r=${Date.now()}`;
   }
 
   function reloadAllStreams(targetCid) {
-    const activeCam = cams[sel] || cams[0];
-    if (!targetCid || (activeCam && activeCam.id === targetCid)) {
-      const mainImg = $('#stream-img-main');
-      if (mainImg && activeCam) {
-        mainImg.style.display = 'block';
-        const mainMsg = $('#msg-main');
-        if (mainMsg) mainMsg.style.display = 'none';
-        refreshImgSrc(mainImg, activeCam.streamUrl);
-      }
-    }
-    cams.forEach((cam) => {
-      if (targetCid && cam.id !== targetCid) return;
-      const gImg = $(`#stream-img-${cam.id}`);
-      if (gImg) {
-        gImg.style.display = 'block';
-        const gMsg = $(`#msg-${cam.id}`);
-        if (gMsg) gMsg.style.display = 'none';
-        refreshImgSrc(gImg, cam.streamUrl);
-      }
-    });
+    syncActiveStreams(true, targetCid || null);
+  }
+
+  function streamImgNeedsAttach(img, msgEl) {
+    if (!img) return false;
+    const curSrc = img.getAttribute('src') || '';
+    if (isBlankStreamSrc(curSrc)) return true;
+    if (img.style.display === 'none' || img.naturalWidth <= 1) return true;
+    if (msgEl && msgEl.style.display !== 'none') return true;
+    return false;
   }
 
   function updateLiveStats() {
     const c = cams[sel] || cams[0];
     const s = ST[c.s] || ST.degraded;
-    const isMainAlive = c.s === 'healthy' || (c.checks && c.checks.feedAlive);
+    const isGrid = $('#layouts button[data-l="grid"]')?.getAttribute('aria-pressed') === 'true';
 
-    // Auto-restore main stream if camera is alive
-    const mainImg = $('#stream-img-main');
-    const mainMsg = $('#msg-main');
-    if (isMainAlive && mainImg && (mainImg.style.display === 'none' || !mainImg.naturalWidth || (mainMsg && mainMsg.style.display !== 'none'))) {
-      mainImg.style.display = 'block';
-      if (mainMsg) mainMsg.style.display = 'none';
-      refreshImgSrc(mainImg, c.streamUrl);
+    // Auto-restore streams in Focus or Split mode whenever Live View is visible
+    if (activeTabIndex === 0 && !isGrid) {
+      $$('#stage img.mjpeg-stream').forEach((stageImg) => {
+        const scid = stageImg.dataset.cid || c.id;
+        const camObj = cams.find((x) => x.id === scid) || c;
+        const isAlive = isAuthenticated && (camObj.s === 'healthy' || camObj.s === 'recovering' || (camObj.checks && camObj.checks.feedAlive));
+        const stageMsg = stageImg.parentElement?.querySelector('.msg-box');
+        if (isAlive && streamImgNeedsAttach(stageImg, stageMsg)) {
+          stageImg.style.display = 'block';
+          if (stageMsg) stageMsg.style.display = 'none';
+          attachStreamImg(stageImg, true);
+        }
+      });
+
+      // Refresh failed or empty sidebar snapshot thumbnails when camera becomes alive
+      $$('.side .thumb-snap').forEach((thumbImg) => {
+        const tcid = thumbImg.dataset.cid;
+        const camObj = cams.find((x) => x.id === tcid);
+        const isAlive = isAuthenticated && camObj && (camObj.s === 'healthy' || camObj.s === 'recovering' || (camObj.checks && camObj.checks.feedAlive));
+        if (isAlive && (thumbImg.style.display === 'none' || thumbImg.naturalWidth <= 1)) {
+          const snapBase = thumbImg.dataset.snapSrc;
+          if (snapBase) {
+            thumbImg.src = `${snapBase.split('?')[0]}?t=${Date.now()}`;
+          }
+        }
+      });
     }
 
     // Update main stage OSD bar & stats
     const mainBar = $('#mc .vbar');
     if (mainBar) {
-      mainBar.innerHTML = `<span><i class="dot ${s[1]}"></i>${escapeHtml(c.n)}</span><em>${s[2]}</em>`;
+      mainBar.innerHTML = `<span><i class="dot ${s[1]}"></i>${escapeHtml(c.n)}</span><em>${escapeHtml(s[2])}</em>`;
     }
     const stageMeta = $('#stage .cmeta');
     if (stageMeta) {
       const statsBox = stageMeta.querySelector('.stats');
       if (statsBox) {
-        statsBox.innerHTML = `<div><b>${c.fps.toFixed(1)} / 15</b><span>fps</span></div><div><b>${c.latencyMs} ms</b><span>latency</span></div><div><b class="ratio-val">${c.aspect}</b><span>ratio</span></div><div><b>${c.w}</b><span>web</span></div>`;
+        statsBox.innerHTML = `<div><b>${c.fps.toFixed(1)} / 15</b><span>fps</span></div><div><b>${c.latencyMs} ms</b><span>latency</span></div><div><b class="ratio-val">${escapeHtml(c.aspect)}</b><span>ratio</span></div><div><b>${c.w}</b><span>web</span></div>`;
       }
       const resTag = stageMeta.querySelector('.res-tag');
       if (resTag && c.resolution) resTag.textContent = c.resolution;
       const checksBox = stageMeta.querySelector('.signal-checks');
       if (checksBox) {
         checksBox.innerHTML = `
-          <div class="signal-check"><i class="dot ${c.checks.portListening ? 'good-t' : 'bad-t'}"></i>Port :${c.p}</div>
+          <div class="signal-check"><i class="dot ${c.checks.portListening ? 'good-t' : 'bad-t'}"></i>Port :${escapeHtml(c.p)}</div>
           <div class="signal-check"><i class="dot ${c.checks.feedAlive ? 'good-t' : 'warn-t'}"></i>Feed Stream</div>
           <div class="signal-check"><i class="dot ${!c.checks.streamFrozen ? 'good-t' : 'bad-t'}"></i>Freeze Detector</div>
           <div class="signal-check"><i class="dot ${c.checks.fpsAdequate ? 'good-t' : 'warn-t'}"></i>FPS Quality</div>
@@ -1491,28 +1629,29 @@
       }
     }
 
-    // Update grid cards if in grid mode
+    // Update grid cards ONLY when in Grid mode on Live View
     cams.forEach((cam) => {
       const cardEl = $(`#feed-${cam.id}`)?.closest('.card');
       if (cardEl) {
         const cs = ST[cam.s] || ST.degraded;
         const vbar = cardEl.querySelector('.vbar');
-        if (vbar) vbar.innerHTML = `<span><i class="dot ${cs[1]}"></i>${escapeHtml(cam.n)}</span><em>${cs[2]}</em>`;
+        if (vbar) vbar.innerHTML = `<span><i class="dot ${cs[1]}"></i>${escapeHtml(cam.n)}</span><em>${escapeHtml(cs[2])}</em>`;
         const statsBox = cardEl.querySelector('.stats');
         if (statsBox) {
-          statsBox.innerHTML = `<div><b>${cam.fps.toFixed(1)} / 15</b><span>fps</span></div><div><b>${cam.latencyMs} ms</b><span>latency</span></div><div><b class="ratio-val">${cam.aspect}</b><span>ratio</span></div><div><b>${cam.w}</b><span>web</span></div>`;
+          statsBox.innerHTML = `<div><b>${cam.fps.toFixed(1)} / 15</b><span>fps</span></div><div><b>${cam.latencyMs} ms</b><span>latency</span></div><div><b class="ratio-val">${escapeHtml(cam.aspect)}</b><span>ratio</span></div><div><b>${cam.w}</b><span>web</span></div>`;
         }
         const resTag = cardEl.querySelector('.res-tag');
         if (resTag && cam.resolution) resTag.textContent = cam.resolution;
 
-        // Auto-restore card stream if recovered
-        const streamImg = cardEl.querySelector('.mjpeg-stream');
-        const msgBox = cardEl.querySelector('.msg-box');
-        const isCamAlive = cam.s === 'healthy' || (cam.checks && cam.checks.feedAlive);
-        if (isCamAlive && streamImg && (streamImg.style.display === 'none' || !streamImg.naturalWidth || (msgBox && msgBox.style.display !== 'none'))) {
-          streamImg.style.display = 'block';
-          if (msgBox) msgBox.style.display = 'none';
-          refreshImgSrc(streamImg, cam.streamUrl);
+        if (activeTabIndex === 0 && isGrid) {
+          const streamImg = cardEl.querySelector('.mjpeg-stream');
+          const msgBox = cardEl.querySelector('.msg-box');
+          const isCamAlive = isAuthenticated && (cam.s === 'healthy' || cam.s === 'recovering' || (cam.checks && cam.checks.feedAlive));
+          if (isCamAlive && streamImgNeedsAttach(streamImg, msgBox)) {
+            streamImg.style.display = 'block';
+            if (msgBox) msgBox.style.display = 'none';
+            attachStreamImg(streamImg, true);
+          }
         }
       }
     });
@@ -1520,13 +1659,20 @@
 
   // --- Dashboard Rendering ---
   function dash() {
-    const n = cams.length, h = cnt('healthy'), d = cnt('degraded'), o = cnt('offline');
+    const n = cams.length, h = cnt('healthy') + cnt('recovering'), d = cnt('degraded'), o = cnt('offline');
     if ($('#fleet-total')) $('#fleet-total').textContent = n;
     if ($('#fleet-healthy')) $('#fleet-healthy').textContent = h;
     if ($('#fleet-degraded')) $('#fleet-degraded').textContent = d;
     if ($('#fleet-offline')) $('#fleet-offline').textContent = o;
 
-    const mon = `${h} of ${n} cameras connected.${d ? ` ${d} degraded and waiting for frames.` : ''}${o ? ` ${o} offline.` : ''}`;
+    const nowTime = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    const mon = h === n
+      ? `${h} of ${n} cameras connected and streaming normally. Checked ${nowTime}.`
+      : `${h} of ${n} cameras connected.${d ? ` ${d} degraded and waiting for frames.` : ''}${o ? ` ${o} offline.` : ''}`;
+    sentences[1] = mon;
+    if (activeTabIndex === 1 && $('#sentence')) {
+      $('#sentence').textContent = mon;
+    }
     if ($('#hcount')) $('#hcount').innerHTML = `<i class="dot ${d || o ? 'warn-t' : 'good-t'}"></i>${h} healthy · ${d} degraded · ${o} offline`;
 
     const prev = $('#prev');
@@ -1534,43 +1680,47 @@
 
     const pickEl = $('#pick');
     if (pickEl && pickEl.children.length === 0) {
-      pickEl.innerHTML = cams.map((c, i) => `<button aria-pressed="${i === pick}" data-i="${i}">Camera ${i + 1}</button>`).join('');
+      pickEl.innerHTML = cams.map((c, i) => `<button aria-pressed="${i === pick}" data-i="${i}">${escapeHtml(c.shortName || `Cam ${i + 1}`)}</button>`).join('');
     }
 
     path();
     drawFps();
-    updateDashEvents();
+    if (isAuthenticated) updateDashEvents();
   }
 
   async function updateDashEvents() {
     const recentBox = $('#dash-recent-events');
-    if (!recentBox) return;
+    if (!recentBox || !isAuthenticated) return;
 
     if (!eventsCache || eventsCache.length === 0) {
       try {
-        const res = await fetch('/api/events?limit=6');
-        const data = await res.json();
-        eventsCache = data.events || [];
+        const res = await fetch('/api/events?limit=6', { credentials: 'same-origin' });
+        if (res.ok) {
+          const data = await res.json();
+          eventsCache = data.events || [];
+        }
       } catch (e) {}
     }
 
     if (eventsCache.length === 0) {
       recentBox.innerHTML = '<div class="empty" style="padding:14px;"><p>No recent events captured</p></div>';
+      if ($('#ev-count')) $('#ev-count').textContent = '0 recent';
       return;
     }
 
     if ($('#ev-count')) $('#ev-count').textContent = `${eventsCache.length} recent`;
 
     recentBox.innerHTML = eventsCache.slice(0, 3).map((ev) => {
-      const camName = ev.cameraName || ev.camera_name || (cams.find((c) => c.id === (ev.cameraId || ev.camera_id))?.name) || ev.cameraId || 'Camera';
+      const cid = ev.cameraId || ev.camera_id || '';
+      const camName = ev.cameraName || ev.camera_name || (cams.find((c) => c.id === cid)?.n) || cid || 'Camera';
       const isAi = !!(ev.primaryClass || (ev.detectedObjects && ev.detectedObjects.length > 0));
       const label = ev.primaryClass
         ? `${ev.primaryClass.charAt(0).toUpperCase() + ev.primaryClass.slice(1)} detected`
         : `Motion detected (${Math.round(ev.score || 0)}%)`;
       return `
         <div class="ev" style="cursor:pointer;" data-ev-snap="${escapeHtml(ev.id)}">
-          <span class="dot ${isAi ? 'good' : 'warn'}"></span>
-          <div style="flex:1">
+          <span class="dot ${isAi ? 'good-t' : 'warn-t'}"></span>
+          <div style="flex:1;min-width:0;">
             <b>${escapeHtml(camName)}</b>
             <span>${escapeHtml(label)} · ${formatDateTime(ev.timestamp)}</span>
           </div>
@@ -1582,13 +1732,29 @@
   // --- AGENT 2: Pipeline Inspector ---
   function path() {
     const c = cams[pick] || cams[0];
-    if ($('#pcam')) $('#pcam').textContent = `Camera ${pick + 1}`;
-    if ($('#path-note-msg')) {
-      $('#path-note-msg').textContent = `Tidak ada frame diterima dari sumber kamera. Pastikan kamera terhubung di IP ${c.ip}`;
+    if ($('#pcam')) $('#pcam').textContent = c.shortName || `Camera ${pick + 1}`;
+    const isHealthy = (c.s === 'healthy' || c.s === 'recovering') && c.fps > 0;
+    const noteEl = $('#path-note');
+    if (noteEl) {
+      noteEl.className = isHealthy ? 'alert good' : 'alert';
+      const useEl = noteEl.querySelector('use');
+      if (useEl) useEl.setAttribute('href', isHealthy ? '#i-check' : '#i-warn');
     }
-    if ($('#dl-port')) $('#dl-port').textContent = `${c.p} · Port listening`;
+    if ($('#path-note-title')) {
+      $('#path-note-title').textContent = isHealthy ? 'Pipeline nominal' : 'Bottleneck detected';
+    }
+    if ($('#path-note-msg')) {
+      $('#path-note-msg').textContent = isHealthy
+        ? `Streaming smoothly at ${c.fps.toFixed(1)} fps (${c.resolution || '1920×1080'}) with ${c.latencyMs} ms latency.`
+        : `Tidak ada frame diterima dari sumber kamera. Pastikan kamera terhubung di IP ${c.ip}.`;
+    }
+    if ($('#dl-last-frame')) $('#dl-last-frame').textContent = isHealthy ? 'Live (< 0.2s)' : (c.lastFrame || '--');
+    if ($('#dl-queue')) $('#dl-queue').textContent = c.queue || '0 / 0';
+    if ($('#dl-errors')) $('#dl-errors').textContent = String(c.decodeErrors || 0);
+    if ($('#dl-stage')) $('#dl-stage').textContent = isHealthy ? 'Nominal' : (c.stage || 'Camera source');
+    if ($('#dl-port')) $('#dl-port').textContent = `${c.p} · ${c.checks?.portListening ? 'Listening' : 'Closed'}`;
 
-    const isDegraded = c.s === 'degraded' || c.fps === 0;
+    const isDegraded = !isHealthy;
     const flow = $('#flow');
     if (flow) {
       const nodes = [
@@ -1622,14 +1788,15 @@
     const d = window.devicePixelRatio || 1;
     const x = cv.getContext('2d');
     const T = 12, B = r.height - 8;
+    const isLight = getTheme() === 'light';
 
     cv.width = r.width * d;
     cv.height = r.height * d;
     x.scale(d, d);
 
     x.font = '11px Urbanist, system-ui, sans-serif';
-    x.fillStyle = '#6f6f6f';
-    x.strokeStyle = 'rgba(255, 255, 255, .1)';
+    x.fillStyle = isLight ? '#5b6064' : '#6f6f6f';
+    x.strokeStyle = isLight ? 'rgba(22, 26, 30, 0.12)' : 'rgba(255, 255, 255, 0.1)';
     x.lineWidth = 1;
 
     [[T, '15'], [B, '0']].forEach(([y, l]) => {
@@ -1645,7 +1812,7 @@
       const val = c.fps || 0;
       const y = B - (val / 15) * (B - T);
 
-      x.strokeStyle = col[i];
+      x.strokeStyle = i === 0 ? (isLight ? '#16191d' : '#f2f2f2') : col[i];
       x.lineWidth = 2.5;
 
       if (history.length > 1) {
@@ -1697,7 +1864,34 @@
 
   // --- Sliding Pill Navigation Tabs ---
   const track = $('#track');
-  const pill = $('#pill');
+
+  function syncTopTabsState(i) {
+    if (!track) return;
+    track.querySelectorAll('.tab[data-go]').forEach((t) => {
+      if (+t.dataset.go === i) t.setAttribute('aria-current', 'page');
+      else t.removeAttribute('aria-current');
+    });
+
+    const moreBtn = $('#tab-more-btn');
+    const moreLabel = $('#tab-more-label');
+    const moreItems = track.querySelectorAll('.tab-more-item');
+
+    moreItems.forEach((it) => {
+      if (+it.dataset.go === i) it.setAttribute('aria-current', 'page');
+      else it.removeAttribute('aria-current');
+    });
+
+    if (i >= 4 && i <= 7) {
+      if (moreBtn) moreBtn.setAttribute('aria-current', 'page');
+      if (moreLabel) {
+        const shortNames = { 4: 'Storage', 5: 'Diagnostics', 6: 'Alerts', 7: 'Setup' };
+        moreLabel.textContent = shortNames[i] || tabs[i][0];
+      }
+    } else {
+      if (moreBtn) moreBtn.removeAttribute('aria-current');
+      if (moreLabel) moreLabel.textContent = 'More';
+    }
+  }
 
   function initTabs() {
     if (!track) return;
@@ -1737,51 +1931,30 @@
     `;
 
     track.innerHTML = '<span class="pill" id="pill"></span>' + primaryHtml + moreHtml;
+    syncTopTabsState(activeTabIndex);
   }
 
   function move() {
     const p = $('#pill');
     const a = track ? track.querySelector('.tab[aria-current="page"]') : null;
-    if (p) {
-      if (a) {
-        p.style.opacity = '1';
-        p.style.width = a.offsetWidth + 'px';
-        p.style.transform = `translateX(${a.offsetLeft}px)`;
-      } else {
-        p.style.opacity = '0';
-      }
+    if (!p || !track) return;
+    if (a) {
+      const tr = track.getBoundingClientRect();
+      const ar = a.getBoundingClientRect();
+      const x = Math.round((ar.left - tr.left) * 10) / 10;
+      const y = Math.round((ar.top - tr.top) * 10) / 10;
+      p.style.opacity = '1';
+      p.style.width = `${ar.width}px`;
+      p.style.height = `${ar.height}px`;
+      p.style.transform = `translate(${x}px, ${y}px)`;
+    } else {
+      p.style.opacity = '0';
     }
   }
 
   function go(i) {
-    if (track) {
-      // Primary tab buttons (0..3)
-      track.querySelectorAll('.tab[data-go]').forEach((t) => {
-        if (+t.dataset.go === i) t.setAttribute('aria-current', 'page');
-        else t.removeAttribute('aria-current');
-      });
-
-      // More button and menu items (4..7)
-      const moreBtn = $('#tab-more-btn');
-      const moreLabel = $('#tab-more-label');
-      const moreItems = track.querySelectorAll('.tab-more-item');
-
-      moreItems.forEach((it) => {
-        if (+it.dataset.go === i) it.setAttribute('aria-current', 'page');
-        else it.removeAttribute('aria-current');
-      });
-
-      if (i >= 4 && i <= 7) {
-        if (moreBtn) moreBtn.setAttribute('aria-current', 'page');
-        if (moreLabel) {
-          const shortNames = { 4: 'Storage', 5: 'Diagnostics', 6: 'Alerts', 7: 'Setup' };
-          moreLabel.textContent = shortNames[i] || tabs[i][0];
-        }
-      } else {
-        if (moreBtn) moreBtn.removeAttribute('aria-current');
-        if (moreLabel) moreLabel.textContent = 'More';
-      }
-    }
+    activeTabIndex = i;
+    syncTopTabsState(i);
 
     // Close more dropdown if open
     $('#tab-more-wrap')?.classList.remove('open');
@@ -1803,13 +1976,18 @@
 
     move();
 
+    // Release MJPEG sockets immediately when leaving Live View
+    if (i !== 0) {
+      syncActiveStreams(false, null);
+    }
+
     if (i === 0) live();
     if (i === 1) { dash(); setTimeout(drawFps, 100); }
-    if (i === 2) loadRecordings();
-    if (i === 3) loadEvents();
-    if (i === 4) loadStoragePage();
-    if (i === 5) loadDiagnostics();
-    if (i === 6) loadNotifications();
+    if (i === 2 && isAuthenticated) loadRecordings();
+    if (i === 3 && isAuthenticated) loadEvents();
+    if (i === 4 && isAuthenticated) loadStoragePage();
+    if (i === 5 && isAuthenticated) loadDiagnostics();
+    if (i === 6 && isAuthenticated) loadNotifications();
 
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }
@@ -1850,6 +2028,7 @@
       }
     }
     $$('#layouts button').forEach((x) => x.setAttribute('aria-pressed', x.dataset.l === l));
+    syncActiveStreams(false, null);
   }
 
   // --- AGENT 1: Service Operations ---
@@ -1869,10 +2048,21 @@
       }
       if (res.ok) {
         toast(successMsg);
+        if (url.includes('/start') || url.includes('/restart')) {
+          cams.forEach((cam) => {
+            if (!targetCid || cam.id === targetCid) {
+              cam.running = true;
+            }
+          });
+        }
         setTimeout(() => {
           pollBackendHealth();
           reloadAllStreams(targetCid || null);
-        }, 1200);
+        }, 1500);
+        setTimeout(() => {
+          pollBackendHealth();
+          reloadAllStreams(targetCid || null);
+        }, 4000);
       } else {
         toast(`Notice: ${data.message || data.error || 'Operation failed'}`);
       }
@@ -1939,6 +2129,13 @@
   // --- AGENT 4: Local Recording & Playback ---
   let recordingsCache = [];
 
+  function resolveCameraDisplayName(cid, fallbackName = '') {
+    if (fallbackName) return fallbackName;
+    if (!cid) return 'Camera';
+    const found = cams.find((c) => c.id === cid || (cid === 'okam-3' && c.id === 'okam_1'));
+    return found ? found.n : cid;
+  }
+
   async function loadRecordings() {
     renderManualRecordingControls();
     const listEl = $('#recordings-list');
@@ -1948,8 +2145,9 @@
       const recUrl = recordingFilterCid
         ? `/api/recordings?cameraId=${encodeURIComponent(recordingFilterCid)}`
         : '/api/recordings';
-      const res = await fetch(recUrl);
+      const res = await fetch(recUrl, { credentials: 'same-origin' });
       if (res.status === 401) {
+        applyServerRole(null, null, false);
         openAuthDialog();
         return;
       }
@@ -1968,7 +2166,8 @@
       listEl.innerHTML = recordingsCache
         .map(
           (rec) => {
-            const camName = rec.cameraName || (cams.find((c) => c.id === (rec.cameraId || rec.camera_id))?.name) || rec.cameraId || rec.camera_name || rec.camera_id || 'Camera';
+            const cid = rec.cameraId || rec.camera_id || '';
+            const camName = resolveCameraDisplayName(cid, rec.cameraName || rec.camera_name);
             const startTime = rec.startTime || rec.start_time || rec.created_at || rec.timestamp;
             const fileSize = rec.fileSizeBytes || rec.file_size || rec.size_bytes || 0;
             const duration = rec.durationSeconds || rec.duration_seconds || rec.duration || 0;
@@ -1979,13 +2178,13 @@
             <span>${formatDateTime(startTime)} · ${formatBytes(fileSize)} · ${formatDuration(duration)}</span>
           </div>
           <div class="acts">
-            <button class="btn sq sm" data-rec-play="${escapeHtml(rec.id)}" title="Play video">
+            <button class="btn sq sm" data-rec-play="${escapeHtml(rec.id)}" aria-label="Play video" title="Play video">
               <svg class="ico"><use href="#i-play"/></svg>
             </button>
-            <a class="btn sq sm" href="/api/recordings/download?id=${encodeURIComponent(rec.id)}" download="" title="Download MP4">
+            <a class="btn sq sm" href="/api/recordings/download?id=${encodeURIComponent(rec.id)}" download="" aria-label="Download MP4" title="Download MP4">
               <svg class="ico"><use href="#i-dl"/></svg>
             </a>
-            <button class="btn sq sm adm" data-rec-del="${escapeHtml(rec.id)}" title="Delete archive">
+            <button class="btn sq sm adm" data-rec-del="${escapeHtml(rec.id)}" aria-label="Delete archive" title="Delete archive">
               <svg class="ico"><use href="#i-trash"/></svg>
             </button>
           </div>
@@ -2011,10 +2210,10 @@
           <b>${escapeHtml(cam.shortName)}</b>
           <div class="sub">
             <span class="tag ${cam.recording ? 'bad' : 'good'}">${cam.recording ? 'RECORDING' : 'IDLE'}</span>
-            <span id="rec-timer-${cam.id}" style="margin-left:6px;font-family:var(--mono);">${cam.recording ? '0s' : '--'}</span>
+            <span id="rec-timer-${escapeHtml(cam.id)}" style="margin-left:6px;font-family:var(--mono);">${cam.recording ? 'LIVE' : '--'}</span>
           </div>
         </div>
-        <button class="btn sm ${cam.recording ? 'dng' : 'primary'} adm" data-act="record" data-cid="${cam.id}">
+        <button class="btn sm ${cam.recording ? 'dng' : 'primary'} adm" data-act="record" data-cid="${escapeHtml(cam.id)}">
           <svg class="ico"><use href="${cam.recording ? '#i-cross' : '#i-play'}"/></svg>
           <span>${cam.recording ? 'Stop' : 'Record'}</span>
         </button>
@@ -2032,27 +2231,34 @@
       try {
         const res = await fetch('/api/recordings/start', {
           method: 'POST',
+          credentials: 'same-origin',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ camera_id: cid, duration: 300 })
+          body: JSON.stringify({ cameraId: cid, duration: 300 })
         });
-        const data = await res.json();
+        if (res.status === 401) return openAuthDialog();
+        const data = await res.json().catch(() => ({}));
+        if (res.status === 403) return toast(data.error || 'Admin access required.');
         if (res.ok && data.status === 'ok') {
           cam.recording = true;
           cam.recordStartTime = Date.now();
           toast(`Recording started on ${cam.shortName}`);
         } else {
-          toast(`Recording notice: ${data.message || 'Decoder is offline'}`);
+          toast(`Recording notice: ${data.message || data.error || 'Decoder is offline'}`);
         }
       } catch (err) {
         toast(`Error: ${err.message}`);
       }
     } else {
       try {
-        await fetch('/api/recordings/stop', {
+        const res = await fetch('/api/recordings/stop', {
           method: 'POST',
+          credentials: 'same-origin',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ camera_id: cid })
+          body: JSON.stringify({ cameraId: cid })
         });
+        if (res.status === 401) return openAuthDialog();
+        const data = await res.json().catch(() => ({}));
+        if (res.status === 403) return toast(data.error || 'Admin access required.');
         cam.recording = false;
         cam.recordStartTime = null;
         toast(`Recording stopped on ${cam.shortName}`);
@@ -2067,15 +2273,21 @@
   }
 
   async function triggerTestMotionRecording() {
-    toast('Triggering automated test motion recording…');
+    const targetCid = recordingFilterCid || 'v380-1';
+    toast(`Triggering automated test motion recording (${targetCid})…`);
     try {
-      const res = await fetch('/api/recordings/trigger-motion?cameraId=v380-1&duration=10', { method: 'POST' });
-      const data = await res.json();
+      const res = await fetch(`/api/recordings/trigger-motion?cameraId=${encodeURIComponent(targetCid)}&duration=10`, {
+        method: 'POST',
+        credentials: 'same-origin'
+      });
+      if (res.status === 401) return openAuthDialog();
+      const data = await res.json().catch(() => ({}));
+      if (res.status === 403) return toast(data.error || 'Admin access required.');
       if (res.ok) {
         toast('Test motion recording generated (10s segment).');
         setTimeout(loadRecordings, 2000);
       } else {
-        toast(`Notice: ${data.message || data.error}`);
+        toast(`Notice: ${data.message || data.error || 'Unable to trigger recording'}`);
       }
     } catch (err) {
       toast(`Error: ${err.message}`);
@@ -2104,7 +2316,8 @@
     }
 
     if (info) {
-      const camName = rec.cameraName || (cams.find((c) => c.id === (rec.cameraId || rec.camera_id))?.name) || rec.cameraId || rec.camera_name || rec.camera_id || 'Camera';
+      const cid = rec.cameraId || rec.camera_id || '';
+      const camName = resolveCameraDisplayName(cid, rec.cameraName || rec.camera_name);
       const startTime = rec.startTime || rec.start_time || rec.created_at || rec.timestamp;
       const duration = rec.durationSeconds || rec.duration_seconds || rec.duration || 0;
       info.textContent = `Streaming ${camName} · Recorded ${formatDateTime(startTime)} (${formatDuration(duration)})`;
@@ -2123,13 +2336,18 @@
   async function deleteRecording(id) {
     if (!confirm('Permanently delete this recording archive?')) return;
     try {
-      const res = await fetch(`/api/recordings?id=${encodeURIComponent(id)}`, { method: 'DELETE' });
+      const res = await fetch(`/api/recordings?id=${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+        credentials: 'same-origin'
+      });
+      if (res.status === 401) return openAuthDialog();
+      const data = await res.json().catch(() => ({}));
+      if (res.status === 403) return toast(data.error || 'Admin access required.');
       if (res.ok) {
         toast('Recording deleted');
         loadRecordings();
       } else {
-        const data = await res.json();
-        toast(`Delete failed: ${data.message || 'File protected by active lock'}`);
+        toast(`Delete failed: ${data.message || data.error || 'File protected by active lock'}`);
       }
     } catch (err) {
       toast(`Delete failed: ${err.message}`);
@@ -2139,37 +2357,80 @@
   // --- AGENT 5 & 6: Events & Edge AI Object Detection ---
   let eventsCache = [];
 
+  function normalizeEventCid(ev) {
+    const raw = ev.cameraId || ev.camera_id || '';
+    return raw === 'okam-3' ? 'okam_1' : raw;
+  }
+
+  function updateEventCounters() {
+    const c1 = eventsCache.filter((e) => normalizeEventCid(e) === 'v380-1').length;
+    const c2 = eventsCache.filter((e) => normalizeEventCid(e) === 'v380-2').length;
+    const c3 = eventsCache.filter((e) => normalizeEventCid(e) === 'okam_1').length;
+    const c4 = eventsCache.filter((e) => normalizeEventCid(e) === 'okam_2').length;
+    const c5 = eventsCache.filter((e) => normalizeEventCid(e) === 'okam_3').length;
+
+    if ($('#cnt-ev-all')) $('#cnt-ev-all').textContent = eventsCache.length;
+    if ($('#cnt-ev-1')) $('#cnt-ev-1').textContent = c1;
+    if ($('#cnt-ev-2')) $('#cnt-ev-2').textContent = c2;
+    if ($('#cnt-ev-3')) $('#cnt-ev-3').textContent = c3;
+    if ($('#cnt-ev-4')) $('#cnt-ev-4').textContent = c4;
+    if ($('#cnt-ev-5')) $('#cnt-ev-5').textContent = c5;
+
+    if ($('#card-cnt-v380-1')) $('#card-cnt-v380-1').textContent = `${c1} Events`;
+    if ($('#card-cnt-v380-2')) $('#card-cnt-v380-2').textContent = `${c2} Events`;
+    if ($('#card-cnt-okam_1')) $('#card-cnt-okam_1').textContent = `${c3} Events`;
+    if ($('#card-cnt-okam_2')) $('#card-cnt-okam_2').textContent = `${c4} Events`;
+    if ($('#card-cnt-okam_3')) $('#card-cnt-okam_3').textContent = `${c5} Events`;
+
+    const tabItem = tabs.find((t) => t[1] === 'v-events');
+    if (tabItem) tabItem[2] = eventsCache.length;
+    const dockEvDot = $('#dock-events-dot');
+    if (dockEvDot) dockEvDot.style.display = eventsCache.length > 0 ? 'block' : 'none';
+    initTabs();
+    move();
+  }
+
   async function loadEvents() {
     const list = $('#events-list');
     if (!list) return;
 
     try {
-      const res = await fetch('/api/events?limit=200');
-      const data = await res.json();
+      const [evRes, aiRes] = await Promise.all([
+        fetch('/api/events?limit=200', { credentials: 'same-origin' }),
+        fetch('/api/ai/status', { credentials: 'same-origin' }).catch(() => null)
+      ]);
+      if (evRes.status === 401) {
+        applyServerRole(null, null, false);
+        openAuthDialog();
+        return;
+      }
+      const data = await evRes.json();
       eventsCache = data.events || [];
 
-      // Update counters for All, Cam 1, Cam 2, Cam 3
-      const count1 = eventsCache.filter((e) => (e.cameraId || e.camera_id) === 'v380-1').length;
-      const count2 = eventsCache.filter((e) => (e.cameraId || e.camera_id) === 'v380-2').length;
-      const count3 = eventsCache.filter((e) => (e.cameraId || e.camera_id) === 'okam-3').length;
+      if (aiRes && aiRes.ok) {
+        const aiData = await aiRes.json().catch(() => null);
+        const aiTag = $('#ai-engine-tag');
+        if (aiTag && aiData) {
+          const prov = String(aiData.worker?.provider || aiData.configuredProvider || '').toLowerCase();
+          if (!aiData.enabled) {
+            aiTag.textContent = 'AI Disabled';
+            aiTag.className = 'tag warn';
+          } else if (prov.includes('dml') || prov.includes('directml')) {
+            aiTag.textContent = 'DirectML GPU Active';
+            aiTag.className = 'tag good';
+          } else if (prov.includes('mock')) {
+            aiTag.textContent = 'Fallback Vision Active';
+            aiTag.className = 'tag warn';
+          } else {
+            aiTag.textContent = 'ONNX CPU Active';
+            aiTag.className = 'tag good';
+          }
+        }
+      }
 
-      if ($('#cnt-ev-all')) $('#cnt-ev-all').textContent = eventsCache.length;
-      if ($('#cnt-ev-1')) $('#cnt-ev-1').textContent = count1;
-      if ($('#cnt-ev-2')) $('#cnt-ev-2').textContent = count2;
-      if ($('#cnt-ev-3')) $('#cnt-ev-3').textContent = count3;
-
-      if ($('#card-cnt-v380-1')) $('#card-cnt-v380-1').textContent = `${count1} Events`;
-      if ($('#card-cnt-v380-2')) $('#card-cnt-v380-2').textContent = `${count2} Events`;
-      if ($('#card-cnt-okam-3')) $('#card-cnt-okam-3').textContent = `${count3} Events`;
-
+      updateEventCounters();
       renderEventsList();
-
-      const tabItem = tabs.find((t) => t[1] === 'v-events');
-      if (tabItem) tabItem[2] = eventsCache.length;
-      const dockEvDot = $('#dock-events-dot');
-      if (dockEvDot) dockEvDot.style.display = eventsCache.length > 0 ? 'block' : 'none';
-      initTabs();
-      move();
+      dash();
     } catch (err) {
       list.innerHTML = `<div class="empty"><p>Error loading events: ${escapeHtml(err.message)}</p></div>`;
     }
@@ -2181,7 +2442,7 @@
 
     let filtered = eventsCache;
     if (eventFilterCid) {
-      filtered = filtered.filter((ev) => (ev.cameraId || ev.camera_id) === eventFilterCid);
+      filtered = filtered.filter((ev) => normalizeEventCid(ev) === eventFilterCid);
     }
 
     if (filtered.length === 0) {
@@ -2196,8 +2457,8 @@
     list.innerHTML = filtered
       .map(
         (ev) => {
-          const cid = ev.cameraId || ev.camera_id || '';
-          const camName = ev.cameraName || ev.camera_name || (cams.find((c) => c.id === cid)?.name) || cid || 'Camera';
+          const cid = normalizeEventCid(ev);
+          const camName = resolveCameraDisplayName(cid, ev.cameraName || ev.camera_name);
           let tagText = 'Motion';
           let tagClass = 'warn';
 
@@ -2219,7 +2480,7 @@
           return `
       <div class="event-card">
         <div class="event-snap" data-ev-snap="${escapeHtml(ev.id)}">
-          <img src="/api/events/snapshot?id=${encodeURIComponent(ev.id)}" alt="Event Snapshot" onerror="this.src='data:image/svg+xml,%3Csvg xmlns=\\'http://www.w3.org/2000/svg\\' viewBox=\\'0 0 24 24\\'%3E%3Ctext x=\\'50%\\' y=\\'50%\\' fill=\\'%23666\\' text-anchor=\\'middle\\'%3ENo Snapshot%3C/text%3E%3C/svg%3E';" />
+          <img src="/api/events/snapshot?id=${encodeURIComponent(ev.id)}" alt="Event Snapshot" loading="lazy" onerror="this.src='data:image/svg+xml,%3Csvg xmlns=\\'http://www.w3.org/2000/svg\\' viewBox=\\'0 0 24 24\\'%3E%3Ctext x=\\'50%\\' y=\\'50%\\' fill=\\'%23666\\' text-anchor=\\'middle\\'%3ENo Snapshot%3C/text%3E%3C/svg%3E';" />
           <span class="tag ${tagClass}">
             ${escapeHtml(tagText)}
           </span>
@@ -2227,7 +2488,7 @@
         <div class="event-info">
           <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px">
             <b>${escapeHtml(camName)}</b>
-            <button class="btn sq sm adm" data-ev-del="${escapeHtml(ev.id)}" title="Delete Event">
+            <button class="btn sq sm adm" data-ev-del="${escapeHtml(ev.id)}" aria-label="Delete event" title="Delete Event">
               <svg class="ico"><use href="#i-trash"/></svg>
             </button>
           </div>
@@ -2240,40 +2501,122 @@
       .join('');
   }
 
+  function drawEventBoundingBoxes(ev, imgEl, canvasEl) {
+    if (!canvasEl || !imgEl) return;
+    const dpr = window.devicePixelRatio || 1;
+    const cw = canvasEl.clientWidth || 640;
+    const ch = canvasEl.clientHeight || 360;
+    canvasEl.width = Math.round(cw * dpr);
+    canvasEl.height = Math.round(ch * dpr);
+    const ctx = canvasEl.getContext('2d');
+    if (!ctx) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, cw, ch);
+
+    const boxes = [];
+    if (Array.isArray(ev.detectedObjects) && ev.detectedObjects.length > 0) {
+      ev.detectedObjects.forEach((d) => {
+        if (d && d.box) {
+          boxes.push({
+            box: d.box,
+            label: `${d.class || 'object'}${d.confidence != null ? ` ${Math.round(d.confidence * 100)}%` : ''}`,
+            color: '#38d996'
+          });
+        }
+      });
+    } else if (ev.boundingBox && typeof ev.boundingBox.width === 'number') {
+      boxes.push({
+        box: ev.boundingBox,
+        label: `motion${ev.score != null ? ` ${Math.round(ev.score)}%` : ''}`,
+        color: '#f5a623'
+      });
+    }
+    if (!boxes.length) return;
+
+    const natW = imgEl.naturalWidth || cw;
+    const natH = imgEl.naturalHeight || ch;
+    const scale = Math.min(cw / natW, ch / natH);
+    const drawW = natW * scale;
+    const drawH = natH * scale;
+    const offsetX = (cw - drawW) / 2;
+    const offsetY = (ch - drawH) / 2;
+
+    ctx.font = '600 12px Urbanist, system-ui, sans-serif';
+    boxes.forEach(({ box, label, color }) => {
+      const bx = offsetX + (Number(box.x) || 0) * drawW;
+      const by = offsetY + (Number(box.y) || 0) * drawH;
+      const bw = Math.max(8, (Number(box.width) || 0) * drawW);
+      const bh = Math.max(8, (Number(box.height) || 0) * drawH);
+
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 2;
+      ctx.strokeRect(bx, by, bw, bh);
+
+      const textW = ctx.measureText(label).width + 10;
+      const pillY = Math.max(2, by - 22);
+      ctx.fillStyle = 'rgba(10, 12, 16, 0.85)';
+      ctx.fillRect(bx, pillY, textW, 20);
+      ctx.fillStyle = color;
+      ctx.fillText(label, bx + 5, pillY + 14);
+    });
+  }
+
   function openEventLightbox(id) {
     const ev = eventsCache.find((e) => e.id === id);
     if (!ev) return;
 
     const dlg = $('#event-dialog');
     const img = $('#lightbox-img');
+    const canvas = $('#lightbox-canvas');
     const details = $('#lightbox-details');
     const title = $('#lightbox-title');
 
-    const cid = ev.cameraId || ev.camera_id || '';
-    const camName = ev.cameraName || ev.camera_name || (cams.find((c) => c.id === cid)?.name) || cid || 'Camera';
+    const cid = normalizeEventCid(ev);
+    const camName = resolveCameraDisplayName(cid, ev.cameraName || ev.camera_name);
     const tagText = ev.primaryClass
       ? ev.primaryClass.charAt(0).toUpperCase() + ev.primaryClass.slice(1)
       : (ev.detectedObjects?.[0]?.class ? ev.detectedObjects[0].class.charAt(0).toUpperCase() + ev.detectedObjects[0].class.slice(1) : 'Motion');
     const confStr = ev.primaryConfidence != null
       ? `${(ev.primaryConfidence * 100).toFixed(1)}%`
-      : (ev.score != null ? `${ev.score.toFixed(1)}% motion` : 'N/A');
+      : (ev.score != null ? `${Number(ev.score).toFixed(1)}% motion` : 'N/A');
 
     if (title) title.textContent = `${camName} — ${tagText}`;
-    if (img) img.src = `/api/events/snapshot?id=${encodeURIComponent(id)}`;
+    if (canvas) {
+      const ctx = canvas.getContext('2d');
+      if (ctx) ctx.clearRect(0, 0, canvas.width, canvas.height);
+    }
     if (details) {
       details.textContent = `Camera: ${camName} (${cid}) | Detection: ${tagText} | Confidence/Score: ${confStr} | Time: ${formatDateTime(ev.timestamp)} | ID: ${ev.id}`;
     }
 
-    if (dlg) dlg.showModal();
+    if (dlg && !dlg.open) dlg.showModal();
+
+    if (img) {
+      img.onload = () => drawEventBoundingBoxes(ev, img, canvas);
+      img.src = `/api/events/snapshot?id=${encodeURIComponent(id)}`;
+      if (img.complete && img.naturalWidth > 0) {
+        requestAnimationFrame(() => drawEventBoundingBoxes(ev, img, canvas));
+      }
+    }
   }
 
   async function deleteEvent(id) {
     try {
-      const res = await fetch(`/api/events?id=${encodeURIComponent(id)}`, { method: 'DELETE' });
+      const res = await fetch(`/api/events?id=${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+        credentials: 'same-origin'
+      });
+      if (res.status === 401) return openAuthDialog();
+      const data = await res.json().catch(() => ({}));
+      if (res.status === 403) return toast(data.error || 'Admin access required.');
       if (res.ok) {
         eventsCache = eventsCache.filter((e) => e.id !== id);
+        updateEventCounters();
         renderEventsList();
+        dash();
         toast('Event removed');
+      } else {
+        toast(`Delete notice: ${data.error || data.message || 'Failed'}`);
       }
     } catch (err) {
       toast(`Delete error: ${err.message}`);
@@ -2283,11 +2626,21 @@
   async function clearAllEvents() {
     if (!confirm('Clear all motion and AI detection events?')) return;
     try {
-      const res = await fetch('/api/events', { method: 'DELETE' });
+      const res = await fetch('/api/events?all=true', {
+        method: 'DELETE',
+        credentials: 'same-origin'
+      });
+      if (res.status === 401) return openAuthDialog();
+      const data = await res.json().catch(() => ({}));
+      if (res.status === 403) return toast(data.error || 'Admin access required.');
       if (res.ok) {
         eventsCache = [];
+        updateEventCounters();
         renderEventsList();
-        toast('All events cleared');
+        dash();
+        toast(`Cleared ${data.clearedCount ?? 'all'} events`);
+      } else {
+        toast(`Clear notice: ${data.error || data.message || 'Failed'}`);
       }
     } catch (err) {
       toast(`Clear error: ${err.message}`);
@@ -2297,16 +2650,44 @@
   async function runAiBenchmark() {
     toast('Running DirectML / CPU AI inference benchmark (5 iterations)…');
     try {
-      const res = await fetch('/api/ai/benchmark?runs=5', { method: 'POST' });
-      const data = await res.json();
+      const res = await fetch('/api/ai/benchmark?runs=5', {
+        method: 'POST',
+        credentials: 'same-origin'
+      });
+      if (res.status === 401) return openAuthDialog();
+      const data = await res.json().catch(() => ({}));
+      if (res.status === 403) return toast(data.error || 'Admin access required.');
       if (res.ok && data.results) {
-        const dml = data.results.DirectML || {};
-        const cpu = data.results.CPU || {};
-        const msg = `AI Benchmark Complete:\nDirectML Latency = ${dml.latencyMs || '--'}ms (${dml.fpsCapacity || '--'} FPS)\nCPU Fallback = ${cpu.latencyMs || '--'}ms`;
-        toast('AI Benchmark finished.');
-        alert(msg);
+        const dml = data.results['DirectML (GPU)'] || data.results.DirectML || null;
+        const cpu = data.results.CPU || null;
+        const mock = data.results.mock || null;
+        const aiTag = $('#ai-engine-tag');
+        if (dml && (dml.avgLatencyMs != null || dml.latencyMs != null)) {
+          const lat = dml.avgLatencyMs ?? dml.latencyMs;
+          const cpuLat = cpu ? (cpu.avgLatencyMs ?? cpu.latencyMs ?? '--') : '--';
+          if (aiTag) {
+            aiTag.textContent = `DirectML ${lat}ms (${dml.fpsCapacity || '--'} fps)`;
+            aiTag.className = 'tag good';
+          }
+          toast(`Benchmark: DirectML ${lat}ms · CPU ${cpuLat}ms`);
+        } else if (cpu && (cpu.avgLatencyMs != null || cpu.latencyMs != null)) {
+          const lat = cpu.avgLatencyMs ?? cpu.latencyMs;
+          if (aiTag) {
+            aiTag.textContent = `CPU ${lat}ms (${cpu.fpsCapacity || '--'} fps)`;
+            aiTag.className = 'tag good';
+          }
+          toast(`Benchmark: ONNX CPU ${lat}ms (${cpu.fpsCapacity || '--'} fps)`);
+        } else if (mock) {
+          if (aiTag) {
+            aiTag.textContent = `Fallback ${mock.latencyMs}ms`;
+            aiTag.className = 'tag warn';
+          }
+          toast(`Benchmark (fallback mode): ${mock.latencyMs}ms`);
+        } else {
+          toast('AI Benchmark completed.');
+        }
       } else {
-        toast(`AI notice: ${data.error || 'DirectML provider ready'}`);
+        toast(`AI notice: ${data.error || data.message || 'Benchmark unavailable'}`);
       }
     } catch (err) {
       toast(`Benchmark error: ${err.message}`);
@@ -2316,29 +2697,39 @@
   // --- AGENT 8: Storage & Retention Manager ---
   async function loadStoragePage() {
     try {
-      const res = await fetch('/api/storage/status');
+      const res = await fetch('/api/storage/status', { credentials: 'same-origin' });
+      if (res.status === 401) {
+        applyServerRole(null, null, false);
+        openAuthDialog();
+        return;
+      }
+      if (!res.ok) return;
       const data = await res.json();
 
       if (data.disk) {
-        const totalGb = (data.disk.total_bytes / 1e9).toFixed(1) + ' GB';
-        const usedGb = (data.disk.used_bytes / 1e9).toFixed(1) + ' GB';
-        const freeGb = (data.disk.free_bytes / 1e9).toFixed(1) + ' GB';
-        const pct = Math.round(data.disk.percent_used || 85);
+        const totalVal = data.disk.totalGb != null ? data.disk.totalGb : (data.disk.totalBytes || data.disk.total_bytes || 0) / 1e9;
+        const usedVal = data.disk.usedGb != null ? data.disk.usedGb : (data.disk.usedBytes || data.disk.used_bytes || 0) / 1e9;
+        const freeVal = data.disk.freeGb != null ? data.disk.freeGb : (data.disk.freeBytes || data.disk.free_bytes || 0) / 1e9;
+        const pct = Math.round(data.disk.usedPercent ?? data.disk.percent_used ?? 0);
 
-        if ($('#st-disk-total')) $('#st-disk-total').textContent = totalGb;
-        if ($('#st-disk-used')) $('#st-disk-used').textContent = usedGb;
-        if ($('#st-disk-free')) $('#st-disk-free').textContent = freeGb;
+        if ($('#st-disk-total')) $('#st-disk-total').textContent = `${Number(totalVal).toFixed(1)} GB`;
+        if ($('#st-disk-used')) $('#st-disk-used').textContent = `${Number(usedVal).toFixed(1)} GB`;
+        if ($('#st-disk-free')) $('#st-disk-free').textContent = `${Number(freeVal).toFixed(1)} GB`;
 
         if ($('#storage-page-percent')) $('#storage-page-percent').innerHTML = `${pct}%<small>used</small>`;
         if ($('#storage-page-ring')) $('#storage-page-ring').style.setProperty('--ring-fill', `${pct}%`);
 
-        if ($('#alert-80')) $('#alert-80').className = `threshold-card ${pct >= 80 ? 'warn-t' : 'good-t'}`;
-        if ($('#alert-90')) $('#alert-90').className = `threshold-card ${pct >= 90 ? 'bad-t' : ''}`;
-        if ($('#alert-95')) $('#alert-95').className = `threshold-card ${pct >= 95 ? 'bad-t' : ''}`;
+        if ($('#alert-80')) $('#alert-80').className = `threshold-card${pct >= 80 ? ' warn-t' : ''}`;
+        if ($('#alert-90')) $('#alert-90').className = `threshold-card${pct >= 90 ? ' bad-t' : ''}`;
+        if ($('#alert-95')) $('#alert-95').className = `threshold-card${pct >= 95 ? ' bad-t' : ''}`;
       }
 
       if (data.forecasting && $('#st-growth-rate')) {
-        const mbPerDay = ((data.forecasting.growth_rate_bytes_per_sec * 86400) / 1e6).toFixed(1);
+        const mbPerDay = data.forecasting.growthRateGbPerDay != null
+          ? (Number(data.forecasting.growthRateGbPerDay) * 1024).toFixed(1)
+          : data.forecasting.growthRateMbPerHour != null
+            ? (Number(data.forecasting.growthRateMbPerHour) * 24).toFixed(1)
+            : (((data.forecasting.growth_rate_bytes_per_sec || 0) * 86400) / 1e6).toFixed(1);
         $('#st-growth-rate').textContent = `+${mbPerDay} MB/day`;
       }
     } catch (err) {
@@ -2349,13 +2740,19 @@
   async function dryRunCleanup() {
     toast('Evaluating retention policies (Dry-Run)…');
     try {
-      const res = await fetch('/api/storage/cleanup?dryRun=true', { method: 'POST' });
-      const data = await res.json();
+      const res = await fetch('/api/storage/cleanup?dryRun=true', {
+        method: 'POST',
+        credentials: 'same-origin'
+      });
+      if (res.status === 401) return openAuthDialog();
+      const data = await res.json().catch(() => ({}));
+      if (res.status === 403) return toast(data.error || 'Admin access required.');
       if (res.ok) {
-        const count = data.recordings_purged?.length || 0;
-        const msg = `Dry-Run Complete: ${count} recordings eligible for purge. No files were deleted.`;
-        toast(msg);
-        alert(msg);
+        const count = data.filesToDeleteCount ?? data.recordings_purged?.length ?? 0;
+        const mb = data.mbToFree != null ? ` (${data.mbToFree} MB)` : '';
+        toast(`Dry-Run Complete: ${count} items eligible for purge${mb}. No files deleted.`);
+      } else {
+        toast(`Dry-run notice: ${data.error || data.message || 'Failed'}`);
       }
     } catch (err) {
       toast(`Dry-run error: ${err.message}`);
@@ -2365,12 +2762,19 @@
   async function executeRetentionCleanup() {
     if (!confirm('Execute retention cleanup and purge expired recordings? Files with active playback or recording locks will be preserved.')) return;
     try {
-      const res = await fetch('/api/storage/cleanup?dryRun=false', { method: 'POST' });
-      const data = await res.json();
+      const res = await fetch('/api/storage/cleanup?dryRun=false', {
+        method: 'POST',
+        credentials: 'same-origin'
+      });
+      if (res.status === 401) return openAuthDialog();
+      const data = await res.json().catch(() => ({}));
+      if (res.status === 403) return toast(data.error || 'Admin access required.');
       if (res.ok) {
-        const count = data.recordings_purged?.length || 0;
+        const count = data.filesDeletedCount ?? data.recordings_purged?.length ?? 0;
         toast(`Retention purge executed: ${count} expired files deleted.`);
         loadStoragePage();
+      } else {
+        toast(`Purge notice: ${data.error || data.message || 'Failed'}`);
       }
     } catch (err) {
       toast(`Purge error: ${err.message}`);
@@ -2380,11 +2784,18 @@
   async function reindexStorage() {
     toast('Reconciling on-disk files with metadata index…');
     try {
-      const res = await fetch('/api/storage/reindex', { method: 'POST' });
-      const data = await res.json();
+      const res = await fetch('/api/storage/reindex', {
+        method: 'POST',
+        credentials: 'same-origin'
+      });
+      if (res.status === 401) return openAuthDialog();
+      const data = await res.json().catch(() => ({}));
+      if (res.status === 403) return toast(data.error || 'Admin access required.');
       if (res.ok) {
         toast('Storage index rebuilt and repaired successfully.');
         loadStoragePage();
+      } else {
+        toast(`Reindex notice: ${data.error || data.message || 'Failed'}`);
       }
     } catch (err) {
       toast(`Reindex error: ${err.message}`);
@@ -2394,29 +2805,61 @@
   // --- AGENT 10: Diagnostics & Export Report ---
   async function loadDiagnostics() {
     try {
-      const res = await fetch('/api/diagnostics/summary');
+      const res = await fetch('/api/diagnostics/summary', { credentials: 'same-origin' });
+      if (res.status === 401) {
+        applyServerRole(null, null, false);
+        openAuthDialog();
+        return;
+      }
+      if (res.status === 403) {
+        if ($('#diag-log-box')) {
+          $('#diag-log-box').textContent = '[RBAC] Diagnostics & system environment details require Administrator privileges.';
+        }
+        ['diag-py-ver', 'diag-dotnet-ver', 'diag-ffmpeg-ver', 'diag-uptime-val'].forEach((id) => {
+          if ($(`#${id}`)) $(`#${id}`).textContent = 'Admin only';
+        });
+        return;
+      }
+      if (!res.ok) return;
       const data = await res.json();
 
       if (data.software) {
-        if ($('#diag-py-ver')) $('#diag-py-ver').textContent = data.software.python || '3.10.11';
-        if ($('#diag-dotnet-ver')) $('#diag-dotnet-ver').textContent = data.software.dotnet || '8.0';
-        if ($('#diag-ffmpeg-ver')) $('#diag-ffmpeg-ver').textContent = data.software.ffmpeg || '6.0';
+        if ($('#diag-app-ver') && data.software.app) $('#diag-app-ver').textContent = data.software.app;
+        const pyVer = typeof data.software.python === 'object' ? data.software.python?.version : data.software.python;
+        const dnVer = typeof data.software.dotnet === 'object' ? data.software.dotnet?.version : data.software.dotnet;
+        const rawFf = typeof data.software.ffmpeg === 'object' ? data.software.ffmpeg?.version : data.software.ffmpeg;
+        const ffVer = rawFf
+          ? String(rawFf).replace(/^ffmpeg version\s+/i, '').replace(/\s+Copyright.*$/i, '').slice(0, 28)
+          : 'Not found';
+
+        if ($('#diag-py-ver')) $('#diag-py-ver').textContent = pyVer || 'Unknown';
+        if ($('#diag-dotnet-ver')) $('#diag-dotnet-ver').textContent = dnVer || 'Not found';
+        if ($('#diag-ffmpeg-ver')) $('#diag-ffmpeg-ver').textContent = ffVer || 'Not found';
       }
 
-      if (data.resources && $('#diag-uptime-val')) {
-        $('#diag-uptime-val').textContent = formatDuration(data.resources.uptimeSeconds);
+      const upSec = data.uptimeSeconds ?? data.resources?.uptimeSeconds;
+      if (upSec != null && $('#diag-uptime-val')) {
+        $('#diag-uptime-val').textContent = formatDuration(upSec);
+      }
+
+      if (data.aiProvider && $('#diag-ai-device')) {
+        const prov = String(data.aiProvider);
+        $('#diag-ai-device').textContent = prov === 'disabled' ? 'Disabled' : prov;
       }
 
       if (data.ports) {
-        const setPort = (id, status) => {
+        const setPort = (id, isOpen) => {
           const el = $(`#${id}`);
           if (!el) return;
-          el.textContent = status ? 'LISTENING' : 'OFFLINE';
-          el.className = status ? 'good-t' : 'bad-t';
+          el.textContent = isOpen ? 'LISTENING' : 'OFFLINE';
+          el.className = isOpen ? 'good-t' : 'bad-t';
         };
-        setPort('diag-p8080', data.ports['8080'] || data.ports[8080]);
-        setPort('diag-p8081', data.ports['8081'] || data.ports[8081]);
-        setPort('diag-p8082', data.ports['8082'] || data.ports[8082]);
+        const camPorts = data.ports.cameras || {};
+        setPort('diag-p3000', data.ports.dashboard ? data.ports.dashboard.status === 'OPEN' : true);
+        setPort('diag-p8080', camPorts['v380-1'] ? camPorts['v380-1']?.http?.status === 'OPEN' : !!data.ports['8080']);
+        setPort('diag-p8081', camPorts['v380-2'] ? camPorts['v380-2']?.http?.status === 'OPEN' : !!data.ports['8081']);
+        const okamPort = camPorts.okam_1 || camPorts['okam-3'];
+        setPort('diag-p8082', okamPort ? okamPort?.http?.status === 'OPEN' : !!data.ports['8082']);
       }
 
       if (data.bundles && $('#diag-bundles-list')) {
@@ -2425,7 +2868,7 @@
           list.innerHTML = `<div class="empty"><p>No diagnostic bundles generated yet.</p></div>`;
         } else {
           list.innerHTML = data.bundles
-            .slice(0, 3)
+            .slice(0, 5)
             .map(
               (b) => `
             <div class="bundle-item">
@@ -2433,9 +2876,14 @@
                 <b>${escapeHtml(b.filename)}</b>
                 <div class="sub">${formatDateTime(b.createdAt)} · ${formatBytes(b.sizeBytes)}</div>
               </div>
-              <a class="btn sq sm" href="/api/diagnostics/download?filename=${encodeURIComponent(b.filename)}" download="" title="Download Bundle">
-                <svg class="ico"><use href="#i-dl"/></svg>
-              </a>
+              <div style="display:flex;gap:6px;align-items:center;">
+                <a class="btn sq sm" href="/api/diagnostics/download?file=${encodeURIComponent(b.filename)}" download="" aria-label="Download bundle" title="Download Bundle">
+                  <svg class="ico"><use href="#i-dl"/></svg>
+                </a>
+                <button class="btn sq sm adm" data-diag-del="${escapeHtml(b.filename)}" aria-label="Delete bundle" title="Delete Bundle">
+                  <svg class="ico"><use href="#i-trash"/></svg>
+                </button>
+              </div>
             </div>
           `
             )
@@ -2444,13 +2892,11 @@
       }
 
       if ($('#diag-log-box')) {
-        $('#diag-log-box').textContent = `[SYSTEM] CamHUB host active on Windows 10/11.
-[PORT 8080] Decoder Kamera 1: Port listening. Status: DEGRADED (0.0 fps).
-[PORT 8081] Decoder Kamera 2: Port listening. Status: DEGRADED (0.0 fps).
-[PORT 8082] Decoder Kamera 3: Port listening. Status: DEGRADED (0.0 fps).
-[SECURITY] Credential redactor active: RTSP tokens, passwords, and secrets sanitized.
-[AI ENGINE] Provider: DirectML (GPU capacity active).
-[STORAGE] Storage retention policy: 14 days video, 7 days snapshots.`;
+        if (Array.isArray(data.recentLogs) && data.recentLogs.length > 0) {
+          $('#diag-log-box').textContent = data.recentLogs.join('\n');
+        } else {
+          $('#diag-log-box').textContent = '[INFO] CamHUB Diagnostics ready. No warning or error events logged.';
+        }
       }
     } catch (err) {
       console.warn('Diagnostics load error:', err);
@@ -2464,13 +2910,21 @@
     if (btn) btn.disabled = true;
 
     try {
-      const res = await fetch('/api/diagnostics/generate', { method: 'POST' });
-      const data = await res.json();
-      if (res.ok && data.status === 'ok') {
+      const res = await fetch('/api/diagnostics/generate', {
+        method: 'POST',
+        credentials: 'same-origin'
+      });
+      if (res.status === 401) return openAuthDialog();
+      const data = await res.json().catch(() => ({}));
+      if (res.status === 403) {
+        toast(data.error || 'Admin access required.');
+        return;
+      }
+      if (res.ok && (data.status === 'ok' || data.success)) {
         toast('Sanitized diagnostic bundle (.ZIP) generated!');
         loadDiagnostics();
       } else {
-        toast(`Bundle notice: ${data.message}`);
+        toast(`Bundle notice: ${data.message || data.error || 'Generation failed'}`);
       }
     } catch (err) {
       toast(`Export failed: ${err.message}`);
@@ -2480,26 +2934,55 @@
     }
   }
 
+  async function deleteDiagnosticBundle(filename) {
+    if (!filename || !confirm(`Delete diagnostic archive "${filename}"?`)) return;
+    try {
+      const res = await fetch(`/api/diagnostics?file=${encodeURIComponent(filename)}`, {
+        method: 'DELETE',
+        credentials: 'same-origin'
+      });
+      if (res.status === 401) return openAuthDialog();
+      const data = await res.json().catch(() => ({}));
+      if (res.status === 403) return toast(data.error || 'Admin access required.');
+      if (res.ok) {
+        toast('Diagnostic bundle deleted');
+        loadDiagnostics();
+      } else {
+        toast(`Delete failed: ${data.message || data.error || 'Bundle not found'}`);
+      }
+    } catch (err) {
+      toast(`Delete error: ${err.message}`);
+    }
+  }
+
   // --- AGENT 9: Notifications Center ---
   let notificationsCache = [];
+
+  function updateNotificationBadges() {
+    const unreadCount = notificationsCache.filter((n) => !n.acknowledged).length;
+    const tabItem = tabs.find((t) => t[1] === 'v-notif');
+    if (tabItem) tabItem[2] = unreadCount;
+    const dockNotifDot = $('#dock-notif-dot');
+    if (dockNotifDot) dockNotifDot.style.display = unreadCount > 0 ? 'block' : 'none';
+    initTabs();
+    move();
+  }
 
   async function loadNotifications() {
     const list = $('#notif-list');
     if (!list) return;
 
     try {
-      const res = await fetch('/api/notifications');
+      const res = await fetch('/api/notifications', { credentials: 'same-origin' });
+      if (res.status === 401) {
+        applyServerRole(null, null, false);
+        openAuthDialog();
+        return;
+      }
       const data = await res.json();
       notificationsCache = data.notifications || [];
       renderNotificationsList();
-
-      const unreadCount = notificationsCache.filter((n) => !n.acknowledged).length;
-      const tabItem = tabs.find((t) => t[1] === 'v-notif');
-      if (tabItem) tabItem[2] = unreadCount;
-      const dockNotifDot = $('#dock-notif-dot');
-      if (dockNotifDot) dockNotifDot.style.display = unreadCount > 0 ? 'block' : 'none';
-      initTabs();
-      move();
+      updateNotificationBadges();
     } catch (err) {
       list.innerHTML = `<div class="empty"><p>Error loading notifications: ${escapeHtml(err.message)}</p></div>`;
     }
@@ -2526,17 +3009,18 @@
     list.innerHTML = filtered
       .map((n) => {
         const dotClass = n.severity === 'critical' ? 'bad-t' : n.severity === 'warning' ? 'warn-t' : 'good-t';
+        const camLabel = n.cameraName || n.camera || n.cameraId || 'System';
         return `
         <div class="notif-item ${n.acknowledged ? '' : 'unread'}">
           <i class="dot ${dotClass}" style="margin-top:5px"></i>
           <div class="notif-main">
             <b>${escapeHtml(n.title)}</b>
             <p>${escapeHtml(n.message)}</p>
-            <span class="notif-time">${formatDateTime(n.timestamp)} · ${escapeHtml(n.camera || 'System')}</span>
+            <span class="notif-time">${formatDateTime(n.timestamp)} · ${escapeHtml(camLabel)}</span>
           </div>
           ${
             !n.acknowledged
-              ? `<button class="btn sq sm" data-notif-ack="${escapeHtml(n.id)}" title="Acknowledge">
+              ? `<button class="btn sq sm adm" data-notif-ack="${escapeHtml(n.id)}" aria-label="Acknowledge notification" title="Acknowledge">
                   <svg class="ico"><use href="#i-check"/></svg>
                 </button>`
               : ''
@@ -2551,9 +3035,12 @@
     try {
       const res = await fetch('/api/notifications/ack', {
         method: 'POST',
+        credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ id })
       });
+      if (res.status === 401) return openAuthDialog();
+      if (res.status === 403) return toast('Admin access required.');
       if (res.ok) {
         toast('Notification acknowledged');
         loadNotifications();
@@ -2567,9 +3054,12 @@
     try {
       const res = await fetch('/api/notifications/ack', {
         method: 'POST',
+        credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ all: true })
       });
+      if (res.status === 401) return openAuthDialog();
+      if (res.status === 403) return toast('Admin access required.');
       if (res.ok) {
         toast('All notifications acknowledged');
         loadNotifications();
@@ -2582,10 +3072,16 @@
   async function clearAllNotifications() {
     if (!confirm('Clear all notification alerts?')) return;
     try {
-      const res = await fetch('/api/notifications', { method: 'DELETE' });
+      const res = await fetch('/api/notifications', {
+        method: 'DELETE',
+        credentials: 'same-origin'
+      });
+      if (res.status === 401) return openAuthDialog();
+      if (res.status === 403) return toast('Admin access required.');
       if (res.ok) {
         notificationsCache = [];
         renderNotificationsList();
+        updateNotificationBadges();
         toast('Notifications cleared');
       }
     } catch (err) {
@@ -2597,14 +3093,18 @@
     try {
       const res = await fetch('/api/notifications/simulate', {
         method: 'POST',
+        credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          category: 'camera_offline',
+          category: 'low_fps',
           severity: 'warning',
-          camera: 'Camera 2, Garage',
+          cameraId: 'v380-2',
+          cameraName: 'Camera 2, Garage',
           message: 'Framerate dropped below 5.0 fps threshold (Simulated alert).'
         })
       });
+      if (res.status === 401) return openAuthDialog();
+      if (res.status === 403) return toast('Admin access required.');
       if (res.ok) {
         toast('Simulated notification dispatched');
         loadNotifications();
@@ -2623,13 +3123,20 @@
     }
     toast('Testing Telegram Bot connection…');
     try {
-      const res = await fetch(`/api/notifications/test-telegram?botToken=${encodeURIComponent(token)}&chatId=${encodeURIComponent(chat)}`, { method: 'POST' });
-      const data = await res.json();
+      const res = await fetch('/api/notifications/test-telegram', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ botToken: token, chatId: chat })
+      });
+      if (res.status === 401) return openAuthDialog();
+      const data = await res.json().catch(() => ({}));
+      if (res.status === 403) return toast(data.error || 'Admin access required.');
       if (res.ok && data.success) {
         toast('Telegram message sent successfully!');
         $('#telegram-dialog')?.close();
       } else {
-        toast(`Telegram notice: ${data.message || data.error}`);
+        toast(`Telegram notice: ${data.message || data.error || 'Connection failed'}`);
       }
     } catch (err) {
       toast(`Telegram test failed: ${err.message}`);
@@ -2642,6 +3149,7 @@
       const healthResp = await fetch('/api/health', { credentials: 'same-origin' });
       if (healthResp.status === 401) {
         applyServerRole(null, null, false);
+        syncActiveStreams(false, null);
         openAuthDialog();
         return;
       }
@@ -2652,6 +3160,18 @@
       ]);
 
       if (healthRes && healthRes.cameras) {
+        if (typeof healthRes.uptimeSeconds === 'number' && healthRes.uptimeSeconds >= 0) {
+          t0 = Date.now() - Math.round(healthRes.uptimeSeconds * 1000);
+        }
+
+        if (Array.isArray(healthRes.activeRecordingCameras)) {
+          const activeSet = new Set(healthRes.activeRecordingCameras);
+          cams.forEach((c) => {
+            c.recording = activeSet.has(c.id);
+          });
+          if (activeTabIndex === 2) renderManualRecordingControls();
+        }
+
         Object.entries(healthRes.cameras).forEach(([cid, camData]) => {
           let localCam = cams.find((c) => c.id === cid);
           if (!localCam && cid === 'okam-3') {
@@ -2665,10 +3185,18 @@
               localCam.latencyMs = Math.round(camData.metrics.latencyMs || 0);
               localCam.queue = `${camData.metrics.queueDepth || 0} / 0`;
               localCam.decodeErrors = camData.metrics.decodeErrors || 0;
+              if (camData.metrics.lastFrameAgeSeconds != null && camData.metrics.lastFrameAgeSeconds < 3600) {
+                localCam.lastFrame = `${Number(camData.metrics.lastFrameAgeSeconds).toFixed(1)}s ago`;
+              } else {
+                localCam.lastFrame = localCam.fps > 0 ? '< 1.0s ago' : '--';
+              }
               if (camData.metrics.resolution && camData.metrics.resolution !== 'unknown') {
                 localCam.resolution = String(camData.metrics.resolution).replace('x', '×');
               }
             }
+            localCam.stage = localCam.s === 'healthy'
+              ? 'Nominal pipeline'
+              : (localCam.checks && localCam.checks.portListening === false ? 'Decoder port' : 'Camera source');
 
             const historyKey = localCam.id;
             if (!fpsHistory[historyKey]) fpsHistory[historyKey] = [];
@@ -2695,44 +3223,92 @@
         const avgLat = activeCams.length
           ? Math.round(activeCams.reduce((acc, c) => acc + (c.latencyMs || 0), 0) / activeCams.length)
           : 0;
+        const webSubs = isAuthenticated && activeTabIndex === 0 ? ($('#cams')?.hidden ? 1 : cams.length) : 0;
+        const mbpsIn = (totalFps * 0.12).toFixed(1);
+        const mbpsOut = (webSubs > 0 ? (totalFps * 0.12 * (webSubs / Math.max(1, cams.length))) : 0).toFixed(1);
         if ($('#tp-fps')) $('#tp-fps').textContent = `${totalFps.toFixed(1)} fps`;
         if ($('#tp-lat')) $('#tp-lat').textContent = `${avgLat} ms`;
+        if ($('#tp-bw')) $('#tp-bw').textContent = `${mbpsIn} / ${mbpsOut} Mbps`;
+        if ($('#tp-subs')) $('#tp-subs').textContent = `${activeCams.length} RTSP · ${webSubs} Web`;
 
         if (healthRes.system) {
-          const cpu = Math.round(healthRes.system.cpu_percent || 28);
-          const mem = Math.round(healthRes.system.memory?.percent || 52);
+          const cpu = Math.round(healthRes.system.cpu?.percent ?? healthRes.system.cpu_percent ?? 0);
+          const memObj = healthRes.system.memory || {};
+          const mem = Math.round(memObj.percent ?? 0);
           if ($('#res-cpu-val')) $('#res-cpu-val').textContent = `${cpu}%`;
           if ($('#res-cpu-bar')) $('#res-cpu-bar').style.setProperty('--w', `${cpu}%`);
-          if ($('#res-mem-val')) $('#res-mem-val').textContent = `8.3 / 16.0 GB (${mem}%)`;
+          if ($('#res-mem-val')) {
+            $('#res-mem-val').textContent = memObj.usedGb != null && memObj.totalGb != null
+              ? `${Number(memObj.usedGb).toFixed(1)} / ${Number(memObj.totalGb).toFixed(1)} GB (${mem}%)`
+              : `${mem}%`;
+          }
           if ($('#res-mem-bar')) $('#res-mem-bar').style.setProperty('--w', `${mem}%`);
+        }
+
+        if (healthRes.ai) {
+          const aiLat = Number(healthRes.ai.avgLatencyMs || healthRes.ai.lastLatencyMs || 0);
+          const aiPct = Math.min(100, Math.max(2, Math.round(aiLat > 0 ? aiLat * 1.2 : 4)));
+          if ($('#res-ai-val')) $('#res-ai-val').textContent = `${aiPct}%`;
+          if ($('#res-ai-bar')) $('#res-ai-bar').style.setProperty('--w', `${aiPct}%`);
         }
 
         dash();
         updateLiveStats();
       }
 
-      // Storage status
+      // Storage status (camelCase schema from CamHubStorageManager.get_storage_overview)
       if (storageRes && storageRes.disk) {
-        const usedGb = (storageRes.disk.used_bytes / 1e9).toFixed(0);
-        const freeGb = (storageRes.disk.free_bytes / 1e9).toFixed(0);
-        const percent = Math.round(storageRes.disk.percent_used || 85);
-        const recMb = (storageRes.recordings?.total_bytes / 1e6 || 10.2).toFixed(1);
-        const snapMb = (storageRes.events?.total_bytes / 1e6 || 2.5).toFixed(1);
-        const forecast = storageRes.forecasting?.estimated_days_remaining
-          ? `${Math.round(storageRes.forecasting.estimated_days_remaining)} days left`
+        const usedGb = Number(storageRes.disk.usedGb ?? (storageRes.disk.usedBytes || storageRes.disk.used_bytes || 0) / 1e9).toFixed(0);
+        const freeGb = Number(storageRes.disk.freeGb ?? (storageRes.disk.freeBytes || storageRes.disk.free_bytes || 0) / 1e9).toFixed(0);
+        const percent = Math.round(storageRes.disk.usedPercent ?? storageRes.disk.percent_used ?? 0);
+        const recMbNum = Number(storageRes.recordings?.totalMb ?? (storageRes.recordings?.totalBytes || storageRes.recordings?.total_bytes || 0) / 1e6);
+        const snapMbNum = Number(storageRes.events?.totalMb ?? (storageRes.events?.totalBytes || storageRes.events?.total_bytes || 0) / 1e6);
+        const dataMbNum = Number(storageRes.camhub?.totalMb ?? (recMbNum + snapMbNum));
+        const daysRem = storageRes.forecasting?.estimatedDaysRemaining ?? storageRes.forecasting?.estimated_days_remaining;
+        const forecast = daysRem != null && daysRem < 365
+          ? `${Math.round(daysRem)} days left`
           : 'Over 30 days left';
 
         if ($('#store-percent')) $('#store-percent').innerHTML = `${percent}%<small>used</small>`;
         if ($('#store-used')) $('#store-used').textContent = `${usedGb} GB`;
         if ($('#store-free')) $('#store-free').textContent = `${freeGb} GB`;
-        if ($('#store-recs')) $('#store-recs').textContent = `${recMb} MB`;
-        if ($('#store-snaps')) $('#store-snaps').textContent = `${snapMb} MB`;
+        if ($('#store-data')) $('#store-data').textContent = `${dataMbNum.toFixed(1)} MB`;
+        if ($('#store-recs')) $('#store-recs').textContent = `${recMbNum.toFixed(1)} MB`;
+        if ($('#store-snaps')) $('#store-snaps').textContent = `${snapMbNum.toFixed(1)} MB`;
         if ($('#store-forecast')) $('#store-forecast').textContent = forecast;
         if ($('#store-ring')) $('#store-ring').style.setProperty('--ring-fill', `${percent}%`);
       }
     } catch (err) {
       console.warn('Telemetry poll notice:', err);
     }
+  }
+
+  function openCameraConfigModal(targetCam) {
+    const cam = targetCam || cams[sel] || cams[0];
+    if (!cam) return;
+    if (currentUserRole !== 'admin') {
+      toast('Administrator privileges required to configure cameras.');
+      return;
+    }
+    editingCamId = cam.id;
+    if ($('#config-cam-name')) $('#config-cam-name').textContent = `${cam.n} (${cam.id})`;
+    if ($('#cfg-name')) $('#cfg-name').value = cam.n;
+    if ($('#cfg-url')) $('#cfg-url').value = cam.streamUrl;
+    if ($('#cfg-location')) $('#cfg-location').value = cam.ip;
+    $('#config-dialog')?.showModal();
+    $('#cfg-name')?.focus();
+  }
+
+  async function hydrateInitialWorkspaceData() {
+    await syncCameraFleetFromServer();
+    live();
+    syncActiveStreams(true, null);
+    await pollBackendHealth();
+    loadEvents().catch(() => {});
+    loadNotifications().catch(() => {});
+    if (activeTabIndex === 2) loadRecordings();
+    if (activeTabIndex === 4) loadStoragePage();
+    if (activeTabIndex === 5) loadDiagnostics();
   }
 
   // --- Global Event Listeners Delegation ---
@@ -2763,29 +3339,13 @@
 
       if (act === 'quick-search') return openQuickSearch();
       if (act === 'theme') return toggleTheme(e);
-      if (act === 'add-cam') {
-        go(7);
-        setTimeout(() => {
-          const inp = $('#cam-name');
-          if (inp) {
-            inp.focus();
-            inp.scrollIntoView({ behavior: 'smooth', block: 'center' });
-          }
-        }, 150);
-        return;
-      }
+      if (act === 'add-cam') return openCameraConfigModal(targetCam);
       if (act === 'record') return toggleRecording(cid);
       if (act === 'start-cam') return startCamera(cid);
       if (act === 'stop-cam') return stopCamera(cid);
       if (act === 'restart-cam') return restartCamera(cid);
       if (act === 'reset-cb') return resetCircuitBreaker(cid);
-      if (act === 'config') {
-        if ($('#config-cam-name')) $('#config-cam-name').textContent = targetCam.n;
-        if ($('#cfg-name')) $('#cfg-name').value = targetCam.n;
-        if ($('#cfg-url')) $('#cfg-url').value = targetCam.streamUrl;
-        if ($('#cfg-location')) $('#cfg-location').value = targetCam.ip;
-        return $('#config-dialog')?.showModal();
-      }
+      if (act === 'config') return openCameraConfigModal(targetCam);
       return;
     }
 
@@ -2884,6 +3444,7 @@
 
     if (c('#refresh')) {
       pollBackendHealth();
+      if (activeTabIndex === 0) syncActiveStreams(true, null);
       return toast('Feeds & telemetry refreshed');
     }
 
@@ -2934,6 +3495,7 @@
 
     // Diagnostics actions
     if (c('#btn-generate-bundle')) return generateDiagnosticBundle();
+    if ((m = c('[data-diag-del]'))) return deleteDiagnosticBundle(m.dataset.diagDel);
 
     // Notifications actions
     if ((m = c('[data-notif-ack]'))) return acknowledgeNotification(m.dataset.notifAck);
@@ -2987,9 +3549,7 @@
         if ($('#auth-password')) $('#auth-password').value = '';
         $('#auth-dialog')?.close();
         toast(`Signed in as ${data.username} (${data.role})`);
-        live();
-        reloadAllStreams(null);
-        pollBackendHealth();
+        await hydrateInitialWorkspaceData();
       } else if (errEl) {
         errEl.textContent = data.error || 'Authentication failed';
         errEl.style.display = 'block';
@@ -3007,23 +3567,64 @@
       await fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin' });
     } catch (_) {}
     applyServerRole(null, null, false);
+    syncActiveStreams(false, null);
     $('#auth-dialog')?.close();
     toast('Signed out');
     openAuthDialog();
   });
 
-  // Config form submit
-  $('#config-form')?.addEventListener('submit', (e) => {
+  // Config form submit (persisted to server via POST /api/cameras/config)
+  $('#config-form')?.addEventListener('submit', async (e) => {
     e.preventDefault();
-    const cam = cams[sel];
-    if (cam) {
-      cam.n = $('#cfg-name').value || cam.n;
-      cam.streamUrl = $('#cfg-url').value || cam.streamUrl;
-      cam.ip = $('#cfg-location').value || cam.ip;
-      toast(`Saved configuration for ${cam.n}`);
-      live();
+    const cam = cams.find((c) => c.id === editingCamId) || cams[sel];
+    if (!cam) {
+      $('#config-dialog')?.close();
+      return;
     }
+
+    const newName = ($('#cfg-name')?.value || '').trim() || cam.n;
+    const rawUrl = ($('#cfg-url')?.value || '').trim() || cam.streamUrl;
+    const cleanUrl = sanitizeStreamUrl(rawUrl, '');
+    if (!cleanUrl) {
+      toast('Invalid stream URL. Use a relative /path or http(s):// URL.');
+      return;
+    }
+    const newIp = ($('#cfg-location')?.value || '').trim() || cam.ip;
+
+    try {
+      const res = await fetch('/api/cameras/config', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          cameraId: cam.id,
+          name: newName,
+          ip: newIp,
+          streamUrl: cleanUrl
+        })
+      });
+      if (res.status === 401) return openAuthDialog();
+      const data = await res.json().catch(() => ({}));
+      if (res.status === 403) {
+        toast(data.error || 'Admin access required.');
+        return;
+      }
+      if (!res.ok) {
+        toast(data.error || 'Failed to save camera configuration.');
+        return;
+      }
+    } catch (err) {
+      toast(`Save error: ${err.message}`);
+      return;
+    }
+
+    cam.n = newName;
+    cam.streamUrl = cleanUrl;
+    cam.ip = newIp;
     $('#config-dialog')?.close();
+    toast(`Saved configuration for ${cam.n}`);
+    live();
+    dash();
   });
 
   // --- Light & Dark Theme Toggle with Circular Reveal Animation ---
@@ -3050,11 +3651,17 @@
     if (btnTheme) {
       btnTheme.title = `Switch to ${newTheme === 'light' ? 'dark' : 'light'} theme`;
     }
+    drawFps();
   }
 
   function toggleTheme(event) {
     const currentTheme = getTheme();
     const newTheme = currentTheme === 'light' ? 'dark' : 'light';
+
+    if (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      applyThemeState(newTheme);
+      return;
+    }
 
     // Get origin coordinates from click event or fallback to button center
     let x = window.innerWidth / 2;
@@ -3164,53 +3771,46 @@
     });
 
     // Quick Actions
+    if (currentUserRole === 'admin') {
+      list.push({
+        type: 'action',
+        title: 'Configure Selected Camera',
+        subtitle: 'Edit camera display name, stream URL, and IP address',
+        icon: 'i-plus',
+        badge: 'Config',
+        action: () => openCameraConfigModal(cams[sel] || cams[0])
+      });
+      list.push({
+        type: 'action',
+        title: 'Restart All Cameras',
+        subtitle: 'Gracefully restart camera worker decoders',
+        icon: 'i-pwr',
+        badge: 'Action',
+        action: () => ask('restart')
+      });
+      list.push({
+        type: 'action',
+        title: 'Run All Cameras',
+        subtitle: 'Start all camera decoders',
+        icon: 'i-play',
+        badge: 'Action',
+        action: () => runAllCameras()
+      });
+      list.push({
+        type: 'action',
+        title: 'Stop All Cameras',
+        subtitle: 'Halt all camera streaming and decoding processes',
+        icon: 'i-stop',
+        badge: 'Action',
+        action: () => ask('stop')
+      });
+    }
     list.push({
       type: 'action',
-      title: 'Add / Discover Camera',
-      subtitle: 'Open camera setup & configuration form',
-      icon: 'i-plus',
-      badge: 'Setup',
-      action: () => {
-        go(7);
-        setTimeout(() => {
-          const inp = $('#cam-name');
-          if (inp) {
-            inp.focus();
-            inp.scrollIntoView({ behavior: 'smooth', block: 'center' });
-          }
-        }, 150);
-      }
-    });
-    list.push({
-      type: 'action',
-      title: 'Restart All Cameras',
-      subtitle: 'Gracefully restart camera worker decoders',
-      icon: 'i-pwr',
-      badge: 'Action',
-      action: () => ask('restart')
-    });
-    list.push({
-      type: 'action',
-      title: 'Run All Cameras',
-      subtitle: 'Start all camera decoders',
-      icon: 'i-play',
-      badge: 'Action',
-      action: () => runAllCameras()
-    });
-    list.push({
-      type: 'action',
-      title: 'Stop All Cameras',
-      subtitle: 'Halt all camera streaming and decoding processes',
-      icon: 'i-stop',
-      badge: 'Action',
-      action: () => ask('stop')
-    });
-    list.push({
-      type: 'action',
-      title: `Switch Role (Current: ${currentUserRole === 'admin' ? 'Admin' : 'Viewer'})`,
-      subtitle: 'Toggle Admin or Viewer UI mode',
+      title: `Account & Session (${isAuthenticated ? `${authUsername} · ${currentUserRole}` : 'Sign in'})`,
+      subtitle: 'Open server authentication & account switcher dialog',
       icon: 'i-shield',
-      badge: 'Role',
+      badge: 'Account',
       action: () => toggleRole()
     });
     list.push({
@@ -3322,14 +3922,11 @@
     }
     if ((e.key === 'n' || e.key === 'N') && !e.ctrlKey && !e.metaKey && !e.altKey) {
       e.preventDefault();
-      go(7);
-      setTimeout(() => {
-        const inp = $('#cam-name');
-        if (inp) {
-          inp.focus();
-          inp.scrollIntoView({ behavior: 'smooth', block: 'center' });
-        }
-      }, 150);
+      if (currentUserRole === 'admin') {
+        openCameraConfigModal(cams[sel] || cams[0]);
+      } else {
+        go(7);
+      }
       return;
     }
     // Theme toggle shortcut: T or t
@@ -3450,7 +4047,10 @@
     pick = +b.dataset.i;
     path();
   });
-  seg('#range', () => drawFps());
+  seg('#range', (b) => {
+    chartRange = b.dataset.range || '1m';
+    drawFps();
+  });
   seg('#recordings-cam-filter', (b) => {
     recordingFilterCid = b.dataset.recCid || '';
     loadRecordings();
@@ -3475,16 +4075,15 @@
   } catch (_) {}
 
   dash();
-  live();
-  go(0); // Start on Live View as designed in user snippet
+  go(0); // Renders Live View once (go(0) invokes live())
 
   if (document.fonts && document.fonts.ready) {
     document.fonts.ready.then(move);
   }
 
-  // Verify server session first, then start periodic polling
+  // Verify server session first, then hydrate streams & start periodic polling
   syncAuthSession(true).then((authed) => {
-    if (authed) pollBackendHealth();
+    if (authed) hydrateInitialWorkspaceData();
   });
   setInterval(() => {
     if (isAuthenticated) pollBackendHealth();

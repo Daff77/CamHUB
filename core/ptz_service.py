@@ -11,6 +11,7 @@ import time
 import socket
 import logging
 import threading
+from xml.sax.saxutils import escape as xml_escape
 from urllib.request import Request, urlopen
 from urllib.error import URLError, HTTPError
 
@@ -31,6 +32,13 @@ DEFAULT_PRESETS = {
         {"id": 3, "name": "Preset 3 · Halaman", "configured": False, "token": "Preset_3", "pan": 0.5, "tilt": -0.1, "zoom": 1.0},
         {"id": 4, "name": "Preset 4 · Gerbang", "configured": False, "token": "Preset_4", "pan": -0.8, "tilt": 0.2, "zoom": 1.4},
         {"id": 5, "name": "Preset 5 · Sudut Jalan", "configured": False, "token": "Preset_5", "pan": 0.9, "tilt": 0.1, "zoom": 1.6}
+    ],
+    "okam_2": [
+        {"id": 1, "name": "Preset 1 · Area Teras", "configured": True, "token": "Preset_1", "pan": 0.0, "tilt": 0.0, "zoom": 1.0},
+        {"id": 2, "name": "Preset 2 · Pintu Utama", "configured": True, "token": "Preset_2", "pan": -0.5, "tilt": 0.0, "zoom": 1.2},
+        {"id": 3, "name": "Preset 3 · Halaman", "configured": False, "token": "Preset_3", "pan": 0.5, "tilt": -0.1, "zoom": 1.0},
+        {"id": 4, "name": "Preset 4 · Gerbang", "configured": False, "token": "Preset_4", "pan": -0.8, "tilt": 0.2, "zoom": 1.4},
+        {"id": 5, "name": "Preset 5 · Parkir", "configured": False, "token": "Preset_5", "pan": 0.9, "tilt": 0.1, "zoom": 1.6}
     ]
 }
 
@@ -322,7 +330,10 @@ class CamHubPTZService:
         if not port or not self._is_port_listening(port):
             return False, f"Camera '{camera_id}' decoder is offline"
 
-        spd = max(0.1, min(1.0, float(speed)))
+        try:
+            spd = max(0.1, min(1.0, float(speed)))
+        except (ValueError, TypeError):
+            spd = 0.5
         z_val = spd if action == "in" else (-spd if action == "out" else 0.0)
 
         # Dispatch ONVIF Zoom SOAP command
@@ -402,10 +413,12 @@ class CamHubPTZService:
 
         token = target.get("token") or f"Preset_{pid}"
 
+        safe_token = xml_escape(str(token), {'"': "&quot;", "'": "&apos;"})
+
         # Dispatch ONVIF GotoPreset SOAP
         goto_soap = f"""<tptz:GotoPreset>
       <tptz:ProfileToken>Profile_1</tptz:ProfileToken>
-      <tptz:PresetToken>{token}</tptz:PresetToken>
+      <tptz:PresetToken>{safe_token}</tptz:PresetToken>
     </tptz:GotoPreset>"""
 
         ok, msg = self._send_onvif_soap(port, "GotoPreset", goto_soap)
@@ -417,6 +430,10 @@ class CamHubPTZService:
             pid = int(preset_id)
         except (ValueError, TypeError):
             return False, f"Invalid preset ID '{preset_id}'"
+        if pid < 1 or pid > 10:
+            return False, f"Preset ID must be between 1 and 10 (got {pid})"
+
+        clean_label = str(name).strip()[:64] if name and str(name).strip() else f"Preset {pid}"
 
         with self.lock:
             if camera_id not in self.presets:
@@ -431,7 +448,7 @@ class CamHubPTZService:
                 self.presets[camera_id].append(target)
 
             target["configured"] = True
-            target["name"] = name.strip() if name and name.strip() else f"Preset {pid}"
+            target["name"] = clean_label
             target["timestamp"] = time.strftime("%Y-%m-%d %H:%M:%S")
 
             self._save_presets()
@@ -441,9 +458,10 @@ class CamHubPTZService:
         if cam:
             port = cam.get("port")
             if port and self._is_port_listening(port):
+                safe_name = xml_escape(target["name"], {'"': "&quot;", "'": "&apos;"})
                 set_soap = f"""<tptz:SetPreset>
       <tptz:ProfileToken>Profile_1</tptz:ProfileToken>
-      <tptz:PresetName>{target['name']}</tptz:PresetName>
+      <tptz:PresetName>{safe_name}</tptz:PresetName>
       <tptz:PresetToken>Preset_{pid}</tptz:PresetToken>
     </tptz:SetPreset>"""
                 self._send_onvif_soap(port, "SetPreset", set_soap)

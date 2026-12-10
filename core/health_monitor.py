@@ -37,13 +37,17 @@ DEFAULT_THRESHOLDS = {
 }
 
 def sanitize_sensitive_data(text: str) -> str:
-    """Mask credentials and passwords from text and URLs."""
+    """Mask credentials, tokens, and passwords from text, CLI flags, and URLs."""
     if not text:
         return ""
     # Mask URL credentials: http://user:pass@host -> http://user:***@host
     text = re.sub(r'://([^:]+):([^@]+)@', r'://\1:***@', text)
     # Mask CLI arguments: --password Secret123 -> --password ***
     text = re.sub(r'(--password\s+)[^\s]+', r'\1***', text, flags=re.IGNORECASE)
+    # Mask query string secrets: ?botToken=xyz&... -> ?botToken=***&...
+    text = re.sub(r'([?&](?:botToken|token|password|secret|bootstrapToken)=)[^&\s]+', r'\1***', text, flags=re.IGNORECASE)
+    # Mask Telegram bot tokens
+    text = re.sub(r'\b\d{8,11}:[A-Za-z0-9_-]{20,50}\b', '[BOT_TOKEN_REDACTED]', text)
     return text
 
 def is_port_listening(port: int, host: str = "127.0.0.1", timeout: float = 0.4) -> bool:

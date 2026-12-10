@@ -1,0 +1,147 @@
+{
+  "healthMonitor": {
+    "pollIntervalSeconds": 3.0,
+    "httpTimeoutSeconds": 1.5,
+    "minFpsHealthy": 5.0,
+    "minFpsDegraded": 0.5,
+    "frameFreshnessTimeoutSec": 4.5,
+    "frozenFrameThresholdSec": 8.0,
+    "maxReconnectsDegraded": 2,
+    "recoveryStabilitySeconds": 6.0,
+    "consecutiveFailuresForOffline": 2
+  },
+  "autoRecovery": {
+    "enabled": true,
+    "maxRestartAttempts": 5,
+    "windowSeconds": 300,
+    "initialBackoffSeconds": 2.0,
+    "maxBackoffSeconds": 30.0,
+    "backoffMultiplier": 2.0,
+    "unhealthyThresholdSeconds": 25.0,
+    "stableDurationToResetAttempts": 30.0
+  },
+  "recording": {
+    "enabled": true,
+    "storagePath": "recordings",
+    "segmentDurationSeconds": 60,
+    "retentionDays": 7,
+    "maxStorageGb": 20.0,
+    "minDiskFreeGb": 5.0,
+    "preferredSource": "rtsp",
+    "autoRecordCameras": []
+  },
+  "storageManagement": {
+    "enabled": true,
+    "checkIntervalSeconds": 60.0,
+    "warningThresholdPercent": 80.0,
+    "criticalThresholdPercent": 90.0,
+    "emergencyThresholdPercent": 95.0,
+    "minDiskFreeGb": 5.0,
+    "retention": {
+      "recordings": {
+        "maxAgeDays": 7,
+        "maxStorageGb": 20.0,
+        "protectActiveRecordings": true,
+        "protectActivePlayback": true
+      },
+      "events": {
+        "maxAgeDays": 7,
+        "maxStorageMb": 1000.0
+      },
+      "tempFiles": {
+        "maxAgeHours": 2.0
+      }
+    }
+  },
+  "motionDetection": {
+    "enabled": true,
+    "samplingIntervalSeconds": 0.5,
+    "analysisWidth": 320,
+    "analysisHeight": 180,
+    "motionThreshold": 25.0,
+    "minMotionAreaPercent": 1.5,
+    "maxMotionAreaPercent": 65.0,
+    "cooldownSeconds": 15.0,
+    "minEventDurationSeconds": 0.6,
+    "autoTriggerRecording": true,
+    "motionClipDurationSeconds": 30,
+    "retentionDays": 7,
+    "maxStorageMb": 1000.0
+  },
+  "aiDetection": {
+    "enabled": true,
+    "provider": "auto",
+    "modelPath": "models/yolov5n.onnx",
+    "confidenceThreshold": 0.40,
+    "nmsThreshold": 0.45,
+    "maxInferenceFps": 2.0,
+    "targetClasses": ["person", "car", "motorcycle", "animal"]
+  },
+  "cameras": [
+    {
+      "id": "v380-1",
+      "name": "Camera 1 · Indoor",
+      "ip": "${CAMHUB_V380_1_IP:-192.168.100.24}",
+      "port": 8080,
+      "rtspPort": 8554,
+      "type": "v380",
+      "cmd": "dotnet run --project \"${CAMHUB_V380_CSPROJ:-../V380Decoder-Fork/V380Decoder.csproj}\" --no-build -- --id ${CAMHUB_V380_1_ID:-124095217} --username ${CAMHUB_V380_1_USER:-admin} --password ${CAMHUB_V380_1_PASS} --ip ${CAMHUB_V380_1_IP:-192.168.100.24} --port 8800 --source lan --output rtsp --quality hd --enable-api --enable-onvif --http-port 8080 --rtsp-port 8554 --debug"
+    },
+    {
+      "id": "v380-2",
+      "name": "Camera 2 · Garage",
+      "ip": "${CAMHUB_V380_2_IP:-192.168.100.4}",
+      "port": 8081,
+      "rtspPort": 8555,
+      "type": "v380",
+      "cmd": "dotnet run --project \"${CAMHUB_V380_CSPROJ:-../V380Decoder-Fork/V380Decoder.csproj}\" --no-build -- --id ${CAMHUB_V380_2_ID:-97357757} --username ${CAMHUB_V380_2_USER:-admin} --password ${CAMHUB_V380_2_PASS} --ip ${CAMHUB_V380_2_IP:-192.168.100.4} --port 8800 --source lan --output rtsp --quality hd --enable-api --enable-onvif --http-port 8081 --rtsp-port 8555 --debug"
+    },
+    {
+      "id": "okam_1",
+      "name": "O-Kam 1 · Panoramic Main",
+      "ip": "${CAMHUB_OKAM_IP:-192.168.100.6}",
+      "port": 8082,
+      "type": "okam",
+      "rtspUrl": "rtsp://${CAMHUB_OKAM_USER:-admin}:${CAMHUB_OKAM_PASS}@${CAMHUB_OKAM_IP:-192.168.100.6}:10554/tcp/av0_0",
+      "rtspTransport": "tcp",
+      "streamPath": "/api/cameras/okam_1/stream.mjpg",
+      "snapshotPath": "/api/cameras/okam_1/snapshot",
+      "metricsPath": "/api/cameras/okam_1/metrics",
+      "aliases": ["okam-3", "okam-1"],
+      "cmd": "python -u core/okam_adapter.py --config config/services_config.json --port 8082 --host ${CAMHUB_ADAPTER_HOST:-127.0.0.1}"
+    },
+    {
+      "id": "okam_2",
+      "name": "O-Kam 2 · PTZ Motorik",
+      "ip": "${CAMHUB_OKAM_IP:-192.168.100.6}",
+      "port": 8082,
+      "type": "okam",
+      "onvifHost": "${CAMHUB_OKAM_IP:-192.168.100.6}",
+      "onvifPort": "${CAMHUB_OKAM_ONVIF_PORT:-10080}",
+      "onvifUsername": "${CAMHUB_OKAM_USER:-admin}",
+      "onvifPassword": "${CAMHUB_OKAM_PASS}",
+      "onvifProfileToken": "${CAMHUB_OKAM_ONVIF_PROFILE:-Profile_1}",
+      "rtspUrl": "rtsp://${CAMHUB_OKAM_USER:-admin}:${CAMHUB_OKAM_PASS}@${CAMHUB_OKAM_IP:-192.168.100.6}:10555/tcp/av0_0",
+      "rtspTransport": "tcp",
+      "streamPath": "/api/cameras/okam_2/stream.mjpg",
+      "snapshotPath": "/api/cameras/okam_2/snapshot",
+      "metricsPath": "/api/cameras/okam_2/metrics",
+      "aliases": ["okam-2"],
+      "cmd": "python -u core/okam_adapter.py --config config/services_config.json --port 8082 --host ${CAMHUB_ADAPTER_HOST:-127.0.0.1}"
+    },
+    {
+      "id": "okam_3",
+      "name": "O-Kam 3 · Sub-Stream Sensor",
+      "ip": "${CAMHUB_OKAM_IP:-192.168.100.6}",
+      "port": 8082,
+      "type": "okam",
+      "rtspUrl": "rtsp://${CAMHUB_OKAM_USER:-admin}:${CAMHUB_OKAM_PASS}@${CAMHUB_OKAM_IP:-192.168.100.6}:10554/tcp/av0_1",
+      "rtspTransport": "tcp",
+      "streamPath": "/api/cameras/okam_3/stream.mjpg",
+      "snapshotPath": "/api/cameras/okam_3/snapshot",
+      "metricsPath": "/api/cameras/okam_3/metrics",
+      "aliases": [],
+      "cmd": "python -u core/okam_adapter.py --config config/services_config.json --port 8082 --host ${CAMHUB_ADAPTER_HOST:-127.0.0.1}"
+    }
+  ]
+}

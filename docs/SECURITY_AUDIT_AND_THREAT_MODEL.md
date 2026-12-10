@@ -120,8 +120,8 @@ Audit terhadap seluruh endpoint yang terdaftar di [`server.py`](file:///c:/Daffa
 - **Lokasi**: [`config/services_config.json`](file:///c:/DaffaP/Project%20df/CamHUB/config/services_config.json)
 - **Kondisi**: Password kamera RTSP dan akun V380 tertulis secara mentah di dalam file JSON:
   ```json
-  "--password Danendra07."
-  "rtsp://admin:Danendra07.@192.168.100.6:10554/tcp/av0_0"
+  "--password <REDACTED_PASSWORD>"
+  "rtsp://admin:<REDACTED_PASSWORD>@192.168.100.6:10554/tcp/av0_0"
   ```
 - **Dampak**: Jika file konfigurasi terbaca, kredensial fisik perangkat kamera langsung terekspos.
 - **Rekomendasi**: Redaksi kredensial dari respons API, sembunyikan dari UI Viewer, serta sediakan enkripsi lokal atau environment variable injection untuk kredensial kamera.

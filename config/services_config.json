@@ -63,6 +63,8 @@
     "maxMotionAreaPercent": 65.0,
     "cooldownSeconds": 15.0,
     "minEventDurationSeconds": 0.6,
+    "autoTriggerRecording": true,
+    "motionClipDurationSeconds": 30,
     "retentionDays": 7,
     "maxStorageMb": 1000.0
   },
@@ -111,26 +113,29 @@
     {
       "id": "v380-1",
       "name": "Camera 1 · Indoor",
+      "ip": "${CAMHUB_V380_1_IP:-192.168.100.24}",
       "port": 8080,
       "rtspPort": 8554,
       "type": "v380",
-      "cmd": "dotnet run --project \"C:\\Users\\daffa\\V380Decoder-Fork\\V380Decoder.csproj\" --no-build -- --id 124095217 --username hendra --password Danendra07. --ip 192.168.100.24 --port 8800 --source lan --output rtsp --quality hd --enable-api --enable-onvif --http-port 8080 --rtsp-port 8554 --debug"
+      "cmd": "dotnet run --project \"${CAMHUB_V380_CSPROJ:-../V380Decoder-Fork/V380Decoder.csproj}\" --no-build -- --id ${CAMHUB_V380_1_ID:-124095217} --username ${CAMHUB_V380_1_USER:-admin} --password ${CAMHUB_V380_1_PASS} --ip ${CAMHUB_V380_1_IP:-192.168.100.24} --port 8800 --source lan --output rtsp --quality hd --enable-api --enable-onvif --http-port 8080 --rtsp-port 8554 --debug"
     },
     {
       "id": "v380-2",
       "name": "Camera 2 · Garage",
+      "ip": "${CAMHUB_V380_2_IP:-192.168.100.4}",
       "port": 8081,
       "rtspPort": 8555,
       "type": "v380",
-      "cmd": "dotnet run --project \"C:\\Users\\daffa\\V380Decoder-Fork\\V380Decoder.csproj\" --no-build -- --id 97357757 --username garasi --password Danendra07. --ip 192.168.100.4 --port 8800 --source lan --output rtsp --quality hd --enable-api --enable-onvif --http-port 8081 --rtsp-port 8555 --debug",
-      "fastRtsCmd": "python -u \"C:\\DaffaP\\Project df\\CamHUB\\core\\okam_adapter.py\" --port 8081 --rtsp \"rtsp://192.168.100.4:554/\""
+      "cmd": "dotnet run --project \"${CAMHUB_V380_CSPROJ:-../V380Decoder-Fork/V380Decoder.csproj}\" --no-build -- --id ${CAMHUB_V380_2_ID:-97357757} --username ${CAMHUB_V380_2_USER:-admin} --password ${CAMHUB_V380_2_PASS} --ip ${CAMHUB_V380_2_IP:-192.168.100.4} --port 8800 --source lan --output rtsp --quality hd --enable-api --enable-onvif --http-port 8081 --rtsp-port 8555 --debug",
+      "fastRtsCmd": "python -u core/okam_adapter.py --host 127.0.0.1 --port 8081 --rtsp \"rtsp://${CAMHUB_V380_2_IP:-192.168.100.4}:554/\""
     },
     {
       "id": "okam_1",
       "name": "O-Kam 1 · Panoramic Main (Sensor Tetap)",
+      "ip": "${CAMHUB_OKAM_IP:-192.168.100.6}",
       "port": 8082,
       "type": "okam",
-      "rtspUrl": "rtsp://admin:Danendra07.@192.168.100.6:10554/tcp/av0_0",
+      "rtspUrl": "rtsp://${CAMHUB_OKAM_USER:-admin}:${CAMHUB_OKAM_PASS}@${CAMHUB_OKAM_IP:-192.168.100.6}:10554/tcp/av0_0",
       "rtspTransport": "tcp",
       "streamPath": "/api/cameras/okam_1/stream.mjpg",
       "snapshotPath": "/api/cameras/okam_1/snapshot",
@@ -141,14 +146,20 @@
       "latency": 0.0,
       "targetFps": 15.0,
       "aliases": ["okam-3", "okam-1"],
-      "cmd": "python -u \"C:\\DaffaP\\Project df\\CamHUB\\core\\okam_adapter.py\" --config config/services_config.json --port 8082"
+      "cmd": "python -u core/okam_adapter.py --config config/services_config.json --port 8082 --host ${CAMHUB_ADAPTER_HOST:-127.0.0.1}"
     },
     {
       "id": "okam_2",
       "name": "O-Kam 2 · PTZ Motorik (Area Teras & Pintu)",
+      "ip": "${CAMHUB_OKAM_IP:-192.168.100.6}",
       "port": 8082,
       "type": "okam",
-      "rtspUrl": "rtsp://admin:Danendra07.@192.168.100.6:10555/tcp/av0_0",
+      "onvifHost": "${CAMHUB_OKAM_IP:-192.168.100.6}",
+      "onvifPort": "${CAMHUB_OKAM_ONVIF_PORT:-10080}",
+      "onvifUsername": "${CAMHUB_OKAM_USER:-admin}",
+      "onvifPassword": "${CAMHUB_OKAM_PASS}",
+      "onvifProfileToken": "${CAMHUB_OKAM_ONVIF_PROFILE:-Profile_1}",
+      "rtspUrl": "rtsp://${CAMHUB_OKAM_USER:-admin}:${CAMHUB_OKAM_PASS}@${CAMHUB_OKAM_IP:-192.168.100.6}:10555/tcp/av0_0",
       "rtspTransport": "tcp",
       "streamPath": "/api/cameras/okam_2/stream.mjpg",
       "snapshotPath": "/api/cameras/okam_2/snapshot",
@@ -159,14 +170,15 @@
       "latency": 0.0,
       "targetFps": 15.0,
       "aliases": ["okam-2"],
-      "cmd": "python -u \"C:\\DaffaP\\Project df\\CamHUB\\core\\okam_adapter.py\" --config config/services_config.json --port 8082"
+      "cmd": "python -u core/okam_adapter.py --config config/services_config.json --port 8082 --host ${CAMHUB_ADAPTER_HOST:-127.0.0.1}"
     },
     {
       "id": "okam_3",
       "name": "O-Kam 3 · Sub-Stream Sensor (Wide Aux)",
+      "ip": "${CAMHUB_OKAM_IP:-192.168.100.6}",
       "port": 8082,
       "type": "okam",
-      "rtspUrl": "rtsp://admin:Danendra07.@192.168.100.6:10554/tcp/av0_1",
+      "rtspUrl": "rtsp://${CAMHUB_OKAM_USER:-admin}:${CAMHUB_OKAM_PASS}@${CAMHUB_OKAM_IP:-192.168.100.6}:10554/tcp/av0_1",
       "rtspTransport": "tcp",
       "streamPath": "/api/cameras/okam_3/stream.mjpg",
       "snapshotPath": "/api/cameras/okam_3/snapshot",
@@ -177,8 +189,7 @@
       "latency": 0.0,
       "targetFps": 15.0,
       "aliases": [],
-      "cmd": "python -u \"C:\\DaffaP\\Project df\\CamHUB\\core\\okam_adapter.py\" --config config/services_config.json --port 8082"
+      "cmd": "python -u core/okam_adapter.py --config config/services_config.json --port 8082 --host ${CAMHUB_ADAPTER_HOST:-127.0.0.1}"
     }
   ]
 }
-

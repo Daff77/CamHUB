@@ -538,6 +538,23 @@ class MotionDetectorService:
             self.save_index()
             return True, f"Deleted event '{event_id}'"
 
+    def clear_all_events(self) -> Tuple[int, int]:
+        """Safely delete all event snapshots on disk and clear indexed entries."""
+        with self.lock:
+            self.load_index()
+            items = list(self.index.items())
+            cleared = 0
+            failed = 0
+            for eid, item in items:
+                can_unindex, _ = self._delete_snapshot_file(item)
+                if can_unindex:
+                    self.index.pop(eid, None)
+                    cleared += 1
+                else:
+                    failed += 1
+            self.save_index()
+            return cleared, failed
+
     def enrich_event_with_ai(self, event_id: str) -> Optional[dict]:
         """Run on-demand AI detection on an existing event's snapshot and update index."""
         evt = self.get_event(event_id)

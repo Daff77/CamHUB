@@ -43,31 +43,42 @@ DEFAULT_SUPERVISOR_CONFIG = {
 
 def kill_process_tree(pid: int, timeout: float = 4.0):
     """Forcefully and cleanly terminate a Windows process tree (parent and all children like ffmpeg)."""
-    if not pid or pid <= 0:
+    try:
+        pid_int = int(pid)
+    except (ValueError, TypeError):
+        return
+    if pid_int <= 0:
         return
     try:
-        # /F = forcefully, /T = tree kill
         subprocess.run(
-            f"taskkill /F /T /PID {pid}",
-            shell=True,
+            ["taskkill", "/F", "/T", "/PID", str(pid_int)],
+            shell=False,
             capture_output=True,
-            timeout=timeout
+            timeout=timeout,
         )
-    except:
+    except Exception:
         pass
 
 def kill_port_owner(port: int, timeout: float = 4.0):
-    """Terminate any process holding a specific TCP port on Windows."""
+    """Terminate any process holding a specific TCP port on Windows without shell=True."""
     try:
-        cmd = f'powershell -NoProfile -Command "(Get-NetTCPConnection -LocalPort {port} -ErrorAction SilentlyContinue).OwningProcess"'
-        out = subprocess.check_output(cmd, shell=True, text=True, timeout=timeout).strip()
+        port_int = int(port)
+        if port_int <= 0 or port_int > 65535:
+            return
+        ps_expr = f"(Get-NetTCPConnection -LocalPort {port_int} -ErrorAction SilentlyContinue).OwningProcess"
+        out = subprocess.check_output(
+            ["powershell", "-NoProfile", "-Command", ps_expr],
+            shell=False,
+            text=True,
+            timeout=timeout,
+        ).strip()
         pids = set(out.split())
         for pid_str in pids:
             if pid_str.isdigit():
                 pid = int(pid_str)
                 if pid > 0:
                     kill_process_tree(pid, timeout=timeout)
-    except:
+    except Exception:
         pass
 
 class CameraSupervisor:

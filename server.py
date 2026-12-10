@@ -41,6 +41,10 @@ from core.notification_center import NotificationCenter
 from core.diagnostics_service import CamHubDiagnosticsService
 from core.ptz_service import CamHubPTZService
 from core.auth_manager import AuthManager, get_required_permission
+from core.env_config import load_dotenv_file, expand_env_vars, load_json_config_with_env
+
+# Load local .env secrets if present (never overwrites explicit process env vars)
+load_dotenv_file(os.path.join(BASE_DIR, ".env"), override=False)
 
 # Config file discovery: config/services_config.json first, fallback to root
 CONFIG_FILE = os.path.join(CONFIG_DIR, "services_config.json")
@@ -53,11 +57,15 @@ STATIC_DIR = WEB_DIR
 ALLOWED_SNAPSHOT_EXTENSIONS = {".jpg", ".jpeg", ".png"}
 
 
+def _expand_env_vars(obj):
+    """Recursively expand ${ENV_VAR} and ${ENV_VAR:-default} placeholders."""
+    return expand_env_vars(obj)
+
+
 def load_config():
     if os.path.exists(CONFIG_FILE):
         try:
-            with open(CONFIG_FILE, "r", encoding="utf-8") as f:
-                return json.load(f)
+            return load_json_config_with_env(CONFIG_FILE, base_dir=BASE_DIR)
         except Exception as e:
             print(f"[SERVER] Error loading config: {e}", file=sys.stderr)
     return {"cameras": []}
@@ -71,30 +79,6 @@ def is_port_open(port):
             return s.connect_ex(("127.0.0.1", int(port))) == 0
     except Exception:
         return False
-
-
-def kill_port_process(port):
-    """Forcefully terminate any process holding a specific port on Windows."""
-    try:
-        port_int = int(port)
-        out = subprocess.check_output(
-            [
-                "powershell",
-                "-NoProfile",
-                "-Command",
-                f"(Get-NetTCPConnection -LocalPort {port_int} -ErrorAction SilentlyContinue).OwningProcess",
-            ],
-            text=True,
-        ).strip()
-        pids = set(out.split())
-        for pid_str in pids:
-            if pid_str.isdigit():
-                pid = int(pid_str)
-                if pid > 0:
-                    subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True)
-                    print(f"[SERVER] Killed PID {pid} on port {port_int}", flush=True)
-    except Exception as e:
-        print(f"[SERVER] kill_port_process error: {e}", file=sys.stderr)
 
 
 def parse_http_byte_range(range_header: str, file_size: int) -> Tuple[int, int]:
@@ -158,107 +142,6 @@ def parse_http_byte_range(range_header: str, file_size: int) -> Tuple[int, int]:
     return start, end
 
 
-class ProcessManager:
-    def __init__(self):
-        self.processes = {}
-
-    def get_status(self):
-        cfg = load_config()
-        status = {}
-        all_running = True
-        any_running = False
-
-        for cam in cfg.get("cameras", []):
-            cid = cam.get("id")
-            port = cam.get("port")
-            running = is_port_open(port)
-
-            status[cid] = {
-                "id": cid,
-                "name": cam.get("name"),
-                "port": port,
-                "running": running,
-            }
-            if running:
-                any_running = True
-            else:
-                all_running = False
-
-        return {
-            "services": status,
-            "allRunning": all_running and len(status) > 0,
-            "anyRunning": any_running,
-        }
-
-    def start_camera(self, cid):
-        cfg = load_config()
-        cam = next((c for c in cfg.get("cameras", []) if c.get("id") == cid or cid in c.get("aliases", [])), None)
-        if not cam:
-            return False, f"Camera '{cid}' not found in configuration"
-
-        port = cam.get("port")
-        if is_port_open(port):
-            return True, f"Camera '{cid}' is already running on port {port}"
-
-        cmd = cam.get("cmd")
-        if not cmd:
-            return False, f"No command defined for camera '{cid}'"
-
-        try:
-            print(f"[SERVER] Spawning camera '{cid}' on port {port}...", flush=True)
-            proc = subprocess.Popen(
-                cmd,
-                shell=True,
-                cwd=BASE_DIR,
-                creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0,
-            )
-            self.processes[cid] = proc
-            return True, f"Started camera '{cid}'"
-        except Exception as e:
-            return False, str(e)
-
-    def stop_camera(self, cid):
-        cfg = load_config()
-        cam = next((c for c in cfg.get("cameras", []) if c.get("id") == cid or cid in c.get("aliases", [])), None)
-        if not cam:
-            return False, f"Camera '{cid}' not found in configuration"
-
-        port = cam.get("port")
-        kill_port_process(port)
-        if cid in self.processes:
-            try:
-                self.processes[cid].terminate()
-            except Exception:
-                pass
-            del self.processes[cid]
-
-        return True, f"Stopped camera '{cid}'"
-
-    def start_all(self):
-        cfg = load_config()
-        results = {}
-        for cam in cfg.get("cameras", []):
-            cid = cam.get("id")
-            ok, msg = self.start_camera(cid)
-            results[cid] = {"success": ok, "message": msg}
-            time.sleep(0.3)
-        return results
-
-    def stop_all(self):
-        cfg = load_config()
-        results = {}
-        for cam in cfg.get("cameras", []):
-            cid = cam.get("id")
-            ok, msg = self.stop_camera(cid)
-            results[cid] = {"success": ok, "message": msg}
-        return results
-
-    def restart_all(self):
-        self.stop_all()
-        time.sleep(1.0)
-        return self.start_all()
-
-
 class CamHubRuntime:
     """
     Holds all service instances for a CamHUB server instance.
@@ -275,8 +158,12 @@ class CamHubRuntime:
     ):
         self.base_dir = os.path.abspath(base_dir)
         self.static_dir = os.path.abspath(static_dir or os.path.join(self.base_dir, "web"))
-        self.config_provider = config_provider or load_config
+        self._raw_config_provider = config_provider or load_config
         self.server_start_time = time.time()
+        self._overrides_lock = threading.RLock()
+        self._overrides_file = os.path.join(self.base_dir, "config", "camera_overrides.json")
+        self._camera_overrides = self._load_camera_overrides()
+        self.config_provider = self._merged_config_provider
 
         def _motion_cfg_provider():
             cfg = dict(self.config_provider() or {})
@@ -314,7 +201,74 @@ class CamHubRuntime:
             storage_manager=self.storage_manager,
             notification_center=self.notification_center,
         )
-        self.ptz_service = CamHubPTZService(self.config_provider)
+        self.ptz_service = CamHubPTZService(
+            self.config_provider,
+            presets_file=os.path.join(self.base_dir, "config", "ptz_presets.json"),
+        )
+
+    def _load_camera_overrides(self) -> dict:
+        if os.path.exists(self._overrides_file):
+            try:
+                with open(self._overrides_file, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                    if isinstance(data, dict):
+                        return data
+            except Exception:
+                pass
+        return {}
+
+    def _save_camera_overrides(self) -> None:
+        try:
+            os.makedirs(os.path.dirname(self._overrides_file), exist_ok=True)
+            tmp = f"{self._overrides_file}.tmp.{os.getpid()}"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(self._camera_overrides, f, indent=2)
+            os.replace(tmp, self._overrides_file)
+        except Exception:
+            pass
+
+    def _merged_config_provider(self) -> dict:
+        raw = self._raw_config_provider() or {}
+        with self._overrides_lock:
+            if not self._camera_overrides:
+                return raw
+            merged = dict(raw)
+            cams = [dict(c) for c in raw.get("cameras", [])]
+            for c in cams:
+                cid = c.get("id")
+                ov = self._camera_overrides.get(cid)
+                if isinstance(ov, dict):
+                    c.update(ov)
+            merged["cameras"] = cams
+            return merged
+
+    def update_camera_config(self, cid: str, updates: dict) -> Optional[dict]:
+        cfg = self._merged_config_provider()
+        cam = next((c for c in cfg.get("cameras", []) if c.get("id") == cid or cid in c.get("aliases", [])), None)
+        if not cam:
+            return None
+        canonical_id = cam.get("id")
+        clean_updates = {}
+        if "name" in updates and str(updates["name"]).strip():
+            clean_updates["name"] = str(updates["name"]).strip()[:80]
+        if "ip" in updates and str(updates["ip"]).strip():
+            clean_updates["ip"] = str(updates["ip"]).strip()[:64]
+        if "streamPath" in updates and str(updates["streamPath"]).strip():
+            sp = str(updates["streamPath"]).strip()
+            if sp.startswith("/") and not sp.startswith("/proxy/") and ".." not in sp:
+                clean_updates["streamPath"] = sp[:128]
+        if "streamUrl" in updates and str(updates["streamUrl"]).strip():
+            su = str(updates["streamUrl"]).strip()
+            if (su.startswith("/") or su.startswith("http://") or su.startswith("https://")) and ".." not in su:
+                clean_updates["uiStreamUrl"] = su[:256]
+        if clean_updates:
+            with self._overrides_lock:
+                existing = dict(self._camera_overrides.get(canonical_id, {}))
+                existing.update(clean_updates)
+                self._camera_overrides[canonical_id] = existing
+                self._save_camera_overrides()
+        updated_cfg = self._merged_config_provider()
+        return next((c for c in updated_cfg.get("cameras", []) if c.get("id") == canonical_id), cam)
 
     def start_background_services(self) -> None:
         self.health_monitor.start()
@@ -390,20 +344,25 @@ class CamHubHandler(SimpleHTTPRequestHandler):
 
         return checked
 
+    def _peer_ip(self) -> Optional[str]:
+        ca = getattr(self, "client_address", None)
+        return ca[0] if ca and len(ca) > 0 else None
+
     def _is_https_request(self) -> bool:
         if not hasattr(self, "headers") or self.headers is None:
+            return False
+        if not self.rt.auth_manager.is_trusted_proxy_peer(self._peer_ip()):
             return False
         xf_proto = (self.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
         return xf_proto == "https"
 
     def _client_key(self) -> str:
-        cfg = self.rt.config_provider() or {}
-        trust_proxy = cfg.get("security", {}).get("trustProxyHeaders", True)
-        if trust_proxy and hasattr(self, "headers") and self.headers:
+        peer = self._peer_ip()
+        if self.rt.auth_manager.is_trusted_proxy_peer(peer) and hasattr(self, "headers") and self.headers:
             xff = (self.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
             if xff:
                 return xff
-        return self.client_address[0] if getattr(self, "client_address", None) else "unknown"
+        return peer or "unknown"
 
     def is_admin_authorized(self) -> bool:
         """
@@ -423,7 +382,7 @@ class CamHubHandler(SimpleHTTPRequestHandler):
         # 1. Cross-Origin mutation guard (CSRF / disallowed Origin defense)
         origin = self.headers.get("Origin") if self.headers else None
         if origin and method.upper() in ("POST", "PUT", "PATCH", "DELETE"):
-            if not auth_mgr.is_origin_allowed(origin, self.headers):
+            if not auth_mgr.is_origin_allowed(origin, self.headers, client_ip=self._peer_ip()):
                 self.send_json(403, {"error": "Origin not allowed"})
                 return False
 
@@ -465,7 +424,7 @@ class CamHubHandler(SimpleHTTPRequestHandler):
     def send_cors_headers(self):
         headers = getattr(self, "headers", None)
         origin = headers.get("Origin") if headers else None
-        if origin and self.rt.auth_manager.is_origin_allowed(origin, headers):
+        if origin and self.rt.auth_manager.is_origin_allowed(origin, headers, client_ip=self._peer_ip()):
             self.send_header("Access-Control-Allow-Origin", origin)
             self.send_header("Access-Control-Allow-Credentials", "true")
             self.send_header("Access-Control-Allow-Methods", "GET, HEAD, POST, DELETE, OPTIONS")
@@ -474,6 +433,9 @@ class CamHubHandler(SimpleHTTPRequestHandler):
         self.send_header("ngrok-skip-browser-warning", "1")
 
     def end_headers(self):
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "SAMEORIGIN")
+        self.send_header("Referrer-Policy", "strict-origin-when-cross-origin")
         super().end_headers()
 
     def send_file_with_range(self, file_path, content_type="video/mp4", as_download=False):
@@ -584,7 +546,7 @@ class CamHubHandler(SimpleHTTPRequestHandler):
 
     def do_OPTIONS(self):
         origin = self.headers.get("Origin") if self.headers else None
-        if origin and not self.rt.auth_manager.is_origin_allowed(origin, self.headers):
+        if origin and not self.rt.auth_manager.is_origin_allowed(origin, self.headers, client_ip=self._peer_ip()):
             self.send_response(403)
             self.send_header("Content-Length", "0")
             self.end_headers()
@@ -840,6 +802,7 @@ class CamHubHandler(SimpleHTTPRequestHandler):
                     "id": cid,
                     "name": cam.get("name", cid),
                     "type": cam.get("type", "unknown"),
+                    "ip": cam.get("ip", "127.0.0.1"),
                     "port": port,
                     "rtspUrl": sanitize_sensitive_data(raw_rtsp),
                     "status": status_str,
@@ -852,6 +815,7 @@ class CamHubHandler(SimpleHTTPRequestHandler):
                     "proxyStreamUrl": f"/proxy/stream/{cid}",
                     "proxySnapshotUrl": f"/proxy/snapshot/{cid}",
                     "proxyMetricsUrl": f"/proxy/metrics/{cid}",
+                    "uiStreamUrl": cam.get("uiStreamUrl"),
                     "aliases": cam.get("aliases", []),
                 })
             self.send_json(200, {"cameras": cam_list})
@@ -918,7 +882,25 @@ class CamHubHandler(SimpleHTTPRequestHandler):
                 else:
                     self.send_json(404, {"error": f"Camera '{cid}' not found in health monitor"})
             else:
-                self.send_json(200, rt.health_monitor.get_all_health())
+                payload = dict(rt.health_monitor.get_all_health())
+                payload["uptimeSeconds"] = round(time.time() - rt.server_start_time, 1)
+                try:
+                    sys_res = rt.diagnostics_service.get_system_resources()
+                    payload["system"] = {
+                        "cpu": sys_res.get("cpu", {}),
+                        "memory": sys_res.get("memory", {}),
+                    }
+                except Exception:
+                    payload["system"] = {}
+                try:
+                    payload["ai"] = rt.motion_service.get_stats().get("ai", {})
+                except Exception:
+                    payload["ai"] = {}
+                try:
+                    payload["activeRecordingCameras"] = rt.recording_manager.get_active_camera_ids()
+                except Exception:
+                    payload["activeRecordingCameras"] = []
+                self.send_json(200, payload)
             return
 
         if url.path.startswith("/api/health/"):
@@ -1037,7 +1019,11 @@ class CamHubHandler(SimpleHTTPRequestHandler):
             limit_str = qs.get("limit", ["100"])[0]
             obj_class = qs.get("objectClass", [None])[0] or qs.get("class", [None])[0]
             category = qs.get("category", [None])[0]
-            min_score = float(score_str) if score_str else None
+            try:
+                min_score = float(score_str) if score_str else None
+            except ValueError:
+                self.send_json(400, {"error": "Invalid 'minScore' numeric parameter"})
+                return
             limit = int(limit_str) if limit_str.isdigit() else 100
 
             events = rt.motion_service.list_events(
@@ -1120,7 +1106,8 @@ class CamHubHandler(SimpleHTTPRequestHandler):
             try:
                 software = rt.diagnostics_service.get_software_versions()
                 resources = rt.diagnostics_service.get_system_resources()
-                ports = rt.diagnostics_service.check_ports()
+                bound_port = getattr(self.server, "server_address", ("127.0.0.1", 3000))[1]
+                ports = rt.diagnostics_service.check_ports(dashboard_port=bound_port)
                 telemetry = rt.diagnostics_service.get_services_telemetry()
                 errors = rt.diagnostics_service.get_recent_errors()
                 bundles = rt.diagnostics_service.list_bundles()
@@ -1129,18 +1116,25 @@ class CamHubHandler(SimpleHTTPRequestHandler):
                     if errors["totalErrorCount"] == 0
                     else ("DEGRADED" if len(errors["offlineCameras"]) < 2 else "CRITICAL")
                 )
+                ai_provider = (
+                    rt.motion_service.ai_detector.active_provider
+                    if rt.motion_service.ai_detector
+                    else "disabled"
+                )
                 self.send_json(
                     200,
                     {
                         "overallStatus": overall,
                         "issueCount": errors["totalErrorCount"],
                         "uptimeSeconds": round(time.time() - rt.server_start_time, 1),
+                        "aiProvider": ai_provider,
                         "software": software,
                         "resources": resources,
                         "ports": ports,
                         "telemetry": telemetry,
                         "errors": errors,
                         "bundles": bundles,
+                        "recentLogs": rt.diagnostics_service.get_recent_logs(80),
                     },
                 )
             except Exception as e:
@@ -1313,20 +1307,19 @@ class CamHubHandler(SimpleHTTPRequestHandler):
             if not cid:
                 self.send_json(400, {"error": "Missing 'cameraId' or 'id' parameter"})
                 return
-            cfg = rt.config_provider()
-            cam = next((c for c in cfg.get("cameras", []) if c.get("id") == cid or cid in c.get("aliases", [])), None)
-            if not cam:
+            updated_cam = rt.update_camera_config(cid, body_json)
+            if not updated_cam:
                 self.send_json(404, {"error": f"Camera '{cid}' not found"})
                 return
-            new_name = (body_json.get("name") or "").strip()
-            if new_name:
-                cam["name"] = new_name
             self.send_json(
                 200,
                 {
                     "success": True,
-                    "cameraId": cam.get("id"),
-                    "name": cam.get("name"),
+                    "cameraId": updated_cam.get("id"),
+                    "name": updated_cam.get("name"),
+                    "ip": updated_cam.get("ip"),
+                    "streamPath": updated_cam.get("streamPath"),
+                    "uiStreamUrl": updated_cam.get("uiStreamUrl"),
                 },
             )
             return
@@ -1576,6 +1569,9 @@ class CamHubHandler(SimpleHTTPRequestHandler):
             return
 
         if url.path == "/api/ai/detect":
+            if not rt.motion_service.ai_detector:
+                self.send_json(503, {"error": "AI Object Detector is not initialized"})
+                return
             if not cid:
                 self.send_json(400, {"error": "Missing 'id' or 'cameraId' parameter"})
                 return
@@ -1590,9 +1586,12 @@ class CamHubHandler(SimpleHTTPRequestHandler):
                 self.send_json(503, {"error": f"Camera decoder on port {port} is offline"})
                 return
 
-            snap_path = cam.get("snapshotPath") or (
-                f"/api/cameras/{cid}/snapshot" if cam.get("type") == "okam" else "/snapshot"
-            )
+            if cid in ("okam_1", "okam_2", "okam_3") or str(cid).startswith("okam_"):
+                snap_path = f"/api/cameras/{cid}/snapshot"
+            else:
+                snap_path = cam.get("snapshotPath") or (
+                    f"/api/cameras/{cid}/snapshot" if cam.get("type") == "okam" else "/snapshot"
+                )
             try:
                 req = Request(f"http://127.0.0.1:{port}{snap_path}")
                 with urlopen(req, timeout=2.0) as resp:
@@ -1713,8 +1712,21 @@ class CamHubHandler(SimpleHTTPRequestHandler):
             return
 
         if url.path == "/api/events":
+            clear_all = qs.get("all", ["false"])[0].lower() == "true"
+            if clear_all and not item_id:
+                cleared, failed = rt.motion_service.clear_all_events()
+                self.send_json(
+                    200 if failed == 0 else 207,
+                    {
+                        "success": failed == 0,
+                        "clearedCount": cleared,
+                        "failedCount": failed,
+                        "message": f"Cleared {cleared} events" + (f" ({failed} failed)" if failed else ""),
+                    },
+                )
+                return
             if not item_id:
-                self.send_json(400, {"error": "Missing 'id' query parameter"})
+                self.send_json(400, {"error": "Missing 'id' query parameter (or pass all=true)"})
                 return
             ok, msg = rt.motion_service.delete_event(item_id)
             if ok:

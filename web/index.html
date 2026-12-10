@@ -7,7 +7,7 @@
 <title>CamHub — Command Center</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Urbanist:wght@400..700&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="styles.css?v=5.9">
+<link rel="stylesheet" href="styles.css?v=6.2">
 </head>
 <body data-role="viewer">
 <!-- SVG Icon Defs -->
@@ -289,7 +289,7 @@
       <div class="grid row3">
         <div class="card">
           <h2 id="pipeline-title">Pipeline · <span id="pcam">Camera 1</span></h2>
-          <div class="cp seg" id="pick" style="width:max-content"></div>
+          <div class="cp seg" id="pick"></div>
           <div class="flow" id="flow"></div>
           <div class="alert" id="path-note">
             <svg class="ico"><use href="#i-warn"/></svg>
@@ -322,11 +322,11 @@
             <div class="empty" id="fps-empty"><p>No frames yet.<br>Rates appear once a camera connects.</p></div>
           </div>
           <div class="legend" style="flex-wrap:wrap;">
-            <span><i style="background:#f2f2f2"></i>Cam 1 (V380): <b id="fps-val-1">0.0 fps</b></span>
+            <span><i id="fps-dot-1" style="background:var(--text)"></i>Cam 1 (V380): <b id="fps-val-1">0.0 fps</b></span>
             <span><i style="background:#6aa9e8"></i>Cam 2 (V380): <b id="fps-val-2">0.0 fps</b></span>
-            <span><i style="background:#00e5ff"></i>O-Kam 1: <b id="fps-val-3">0.0 fps</b></span>
-            <span><i style="background:#7dd87d"></i>O-Kam 2: <b id="fps-val-4">0.0 fps</b></span>
-            <span><i style="background:#f5b942"></i>O-Kam 3: <b id="fps-val-5">0.0 fps</b></span>
+            <span><i style="background:#3be8b0"></i>O-Kam 1: <b id="fps-val-3">0.0 fps</b></span>
+            <span><i style="background:#f5a623"></i>O-Kam 2: <b id="fps-val-4">0.0 fps</b></span>
+            <span><i style="background:#b88cff"></i>O-Kam 3: <b id="fps-val-5">0.0 fps</b></span>
           </div>
         </div>
       </div>
@@ -370,7 +370,7 @@
 
       <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:14px">
         <span class="tag good">Active file locks protect recordings and playback streams from automated purge.</span>
-        <button class="btn sm" id="btn-trigger-motion">
+        <button class="btn sm adm" id="btn-trigger-motion">
           <svg class="ico"><use href="#i-spark"/></svg><span>Trigger Test Motion Recording</span>
         </button>
       </div>
@@ -395,7 +395,7 @@
         <div class="card">
           <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:8px;flex-wrap:wrap">
             <h2>Archive Segments</h2>
-            <button class="btn sq sm" id="refresh-recordings" title="Refresh recordings list">
+            <button class="btn sq sm" id="refresh-recordings" aria-label="Refresh recordings list" title="Refresh recordings list">
               <svg class="ico"><use href="#i-re"/></svg>
             </button>
           </div>
@@ -422,16 +422,16 @@
             <h2>Edge AI Object Detection Engine</h2>
             <p class="sub">Hardware-accelerated neural object classification with DirectML GPU provider</p>
           </div>
-          <div style="display:flex;gap:8px;align-items:center">
-            <span class="tag good" id="ai-engine-tag">DirectML GPU Active</span>
-            <button class="btn sm primary" id="btn-ai-benchmark">
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+            <span class="tag good" id="ai-engine-tag">Checking AI Engine…</span>
+            <button class="btn sm primary adm" id="btn-ai-benchmark">
               <svg class="ico"><use href="#i-cpu"/></svg><span>Run AI Benchmark</span>
             </button>
           </div>
         </div>
       </div>
 
-      <!-- Camera 1-3 AI & Event Fleet Summary Cards -->
+      <!-- Camera Fleet AI & Event Summary Cards -->
       <div class="grid prev" id="events-fleet-cards" style="margin-bottom:16px;">
         <div class="card" style="padding:14px;cursor:pointer;" data-filter-cid="v380-1">
           <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
@@ -441,7 +441,7 @@
           <p class="sub" style="margin:0 0 6px;">Targets: Person, Animal · Threshold: 35%</p>
           <div style="display:flex;justify-content:space-between;align-items:center;font-size:12px;color:var(--muted)">
             <span>Port: 8080 · LAN</span>
-            <b id="card-cnt-v380-1" class="good-t">20 Events</b>
+            <b id="card-cnt-v380-1" class="good-t">0 Events</b>
           </div>
         </div>
 
@@ -453,29 +453,55 @@
           <p class="sub" style="margin:0 0 6px;">Targets: Person, Car, Motorcycle · Threshold: 40%</p>
           <div style="display:flex;justify-content:space-between;align-items:center;font-size:12px;color:var(--muted)">
             <span>Port: 8081 · LAN</span>
-            <b id="card-cnt-v380-2" class="good-t">12 Events</b>
+            <b id="card-cnt-v380-2" class="good-t">0 Events</b>
           </div>
         </div>
 
-        <div class="card" style="padding:14px;cursor:pointer;" data-filter-cid="okam-3">
+        <div class="card" style="padding:14px;cursor:pointer;" data-filter-cid="okam_1">
           <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
-            <b>Camera 3 · O-Kam Pro</b>
+            <b>O-Kam 1 · Panoramic</b>
             <span class="tag good">AI Active</span>
           </div>
           <p class="sub" style="margin:0 0 6px;">Targets: Person, Car, Animal · Threshold: 40%</p>
           <div style="display:flex;justify-content:space-between;align-items:center;font-size:12px;color:var(--muted)">
             <span>Port: 8082 · RTSP</span>
-            <b id="card-cnt-okam-3" class="good-t">30 Events</b>
+            <b id="card-cnt-okam_1" class="good-t">0 Events</b>
+          </div>
+        </div>
+
+        <div class="card" style="padding:14px;cursor:pointer;" data-filter-cid="okam_2">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
+            <b>O-Kam 2 · PTZ Motorik</b>
+            <span class="tag good">AI Active</span>
+          </div>
+          <p class="sub" style="margin:0 0 6px;">Targets: Person, Car, Animal · Threshold: 40%</p>
+          <div style="display:flex;justify-content:space-between;align-items:center;font-size:12px;color:var(--muted)">
+            <span>Port: 8082 · RTSP</span>
+            <b id="card-cnt-okam_2" class="good-t">0 Events</b>
+          </div>
+        </div>
+
+        <div class="card" style="padding:14px;cursor:pointer;" data-filter-cid="okam_3">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
+            <b>O-Kam 3 · Sub-Stream</b>
+            <span class="tag good">AI Active</span>
+          </div>
+          <p class="sub" style="margin:0 0 6px;">Targets: Person, Car, Animal · Threshold: 40%</p>
+          <div style="display:flex;justify-content:space-between;align-items:center;font-size:12px;color:var(--muted)">
+            <span>Port: 8082 · RTSP</span>
+            <b id="card-cnt-okam_3" class="good-t">0 Events</b>
           </div>
         </div>
       </div>
 
       <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:14px">
         <div class="seg" id="events-cam-filter" role="group" aria-label="Filter events by camera">
-          <button aria-pressed="true" data-cid="" id="filter-ev-all">All Cameras (<span id="cnt-ev-all">0</span>)</button>
-          <button aria-pressed="false" data-cid="v380-1" id="filter-ev-1">Camera 1 (<span id="cnt-ev-1">0</span>)</button>
-          <button aria-pressed="false" data-cid="v380-2" id="filter-ev-2">Camera 2 (<span id="cnt-ev-2">0</span>)</button>
-          <button aria-pressed="false" data-cid="okam-3" id="filter-ev-3">Camera 3 (<span id="cnt-ev-3">0</span>)</button>
+          <button aria-pressed="true" data-cid="" id="filter-ev-all">All (<span id="cnt-ev-all">0</span>)</button>
+          <button aria-pressed="false" data-cid="v380-1" id="filter-ev-1">Cam 1 (<span id="cnt-ev-1">0</span>)</button>
+          <button aria-pressed="false" data-cid="v380-2" id="filter-ev-2">Cam 2 (<span id="cnt-ev-2">0</span>)</button>
+          <button aria-pressed="false" data-cid="okam_1" id="filter-ev-3">O-Kam 1 (<span id="cnt-ev-3">0</span>)</button>
+          <button aria-pressed="false" data-cid="okam_2" id="filter-ev-4">O-Kam 2 (<span id="cnt-ev-4">0</span>)</button>
+          <button aria-pressed="false" data-cid="okam_3" id="filter-ev-5">O-Kam 3 (<span id="cnt-ev-5">0</span>)</button>
         </div>
         <button class="btn sm adm" id="clear-events-btn">
           <svg class="ico"><use href="#i-trash"/></svg><span>Clear Events</span>
@@ -518,16 +544,16 @@
           <div style="display:grid;gap:12px;margin-top:16px;">
             <div style="padding:14px;border-radius:16px;background:var(--well);border:1px solid var(--line);">
               <b>Retention Rules</b>
-              <p class="sub" style="margin:4px 0 12px;">Videos: 14 days retention · Snapshots: 7 days · Max storage: 100 GB</p>
-              <div style="display:flex;gap:8px;">
-                <button class="btn sm" id="btn-dry-run-cleanup"><svg class="ico"><use href="#i-check"/></svg><span>Dry-Run Cleanup</span></button>
+              <p class="sub" id="retention-rules-desc" style="margin:4px 0 12px;">Videos: 7 days retention · Snapshots: 7 days · Max storage: 20 GB</p>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                <button class="btn sm adm" id="btn-dry-run-cleanup"><svg class="ico"><use href="#i-check"/></svg><span>Dry-Run Cleanup</span></button>
                 <button class="btn sm dng adm" id="btn-exec-cleanup"><svg class="ico"><use href="#i-trash"/></svg><span>Execute Purge</span></button>
               </div>
             </div>
 
             <div style="padding:14px;border-radius:16px;background:var(--well);border:1px solid var(--line);">
               <b>Self-Healing Index Recovery</b>
-              <p class="sub" style="margin:4px 0 12px;">Reconcile on-disk files with SQLite metadata to repair corrupted records.</p>
+              <p class="sub" style="margin:4px 0 12px;">Reconcile on-disk media files with the canonical JSON index to repair stale or missing records.</p>
               <button class="btn sm adm" id="btn-reindex-storage"><svg class="ico"><use href="#i-re"/></svg><span>Rebuild Storage Index</span></button>
             </div>
           </div>
@@ -541,7 +567,7 @@
         <div class="card">
           <h2>System &amp; Engine Versions</h2>
           <p class="sub">Installed runtimes and service host details</p>
-          <div class="diag-row"><span>Application</span><b id="diag-app-ver">CamHUB v1.4.0</b></div>
+          <div class="diag-row"><span>Application</span><b id="diag-app-ver">CamHUB v2.3.0</b></div>
           <div class="diag-row"><span>Python Host</span><b id="diag-py-ver">--</b></div>
           <div class="diag-row"><span>.NET Runtime</span><b id="diag-dotnet-ver">--</b></div>
           <div class="diag-row"><span>FFmpeg Transcoder</span><b id="diag-ffmpeg-ver">--</b></div>
@@ -553,8 +579,8 @@
           <p class="sub">Local TCP decoders and HTTP stream endpoints</p>
           <div class="diag-row"><span>Port 8080 (Camera 1)</span><b id="diag-p8080">Checking…</b></div>
           <div class="diag-row"><span>Port 8081 (Camera 2)</span><b id="diag-p8081">Checking…</b></div>
-          <div class="diag-row"><span>Port 8082 (Camera 3)</span><b id="diag-p8082">Checking…</b></div>
-          <div class="diag-row"><span>Backend API (Port 3000)</span><b class="good-t">LISTENING</b></div>
+          <div class="diag-row"><span>Port 8082 (O-Kam 1–3)</span><b id="diag-p8082">Checking…</b></div>
+          <div class="diag-row"><span>Backend API (Host)</span><b id="diag-p3000" class="good-t">LISTENING</b></div>
           <div class="diag-row"><span>ONVIF PTZ Service</span><b class="good-t">Profile S / Active</b></div>
           <div class="diag-row"><span>AI Inference Device</span><b id="diag-ai-device">DirectML / CPU</b></div>
         </div>
@@ -588,11 +614,11 @@
           <button aria-pressed="false" data-sev="warning">Warning</button>
           <button aria-pressed="false" data-sev="info">Info</button>
         </div>
-        <div style="display:flex;gap:8px;">
-          <button class="btn sm" id="notif-ack-all">Acknowledge All</button>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button class="btn sm adm" id="notif-ack-all">Acknowledge All</button>
           <button class="btn sm adm" id="notif-clear-all"><svg class="ico"><use href="#i-trash"/></svg><span>Clear</span></button>
-          <button class="btn sm" id="notif-simulate">Simulate Alert</button>
-          <button class="btn sm" id="btn-telegram-settings"><svg class="ico"><use href="#i-send"/></svg><span>Telegram Bot</span></button>
+          <button class="btn sm adm" id="notif-simulate">Simulate Alert</button>
+          <button class="btn sm adm" id="btn-telegram-settings"><svg class="ico"><use href="#i-send"/></svg><span>Telegram Bot</span></button>
         </div>
       </div>
       <div class="notif-list" id="notif-list">
@@ -640,12 +666,12 @@
     </section>
   </main>
 
-  <p class="foot">CamHub · Local-first monitoring, nothing leaves your network · v1.4.0</p>
+  <p class="foot">CamHub · Local-first monitoring, nothing leaves your network · v2.3.0</p>
 </div>
 
 <!-- Modal Dialogs -->
 <dialog id="dlg" aria-labelledby="dt">
-  <h2 id="dt">Restart all 3 cameras?</h2>
+  <h2 id="dt">Restart all cameras?</h2>
   <p id="dp">Live feeds disconnect while the camera processes restart.</p>
   <div class="acts">
     <button class="btn" id="no" autofocus>Cancel</button>
@@ -653,8 +679,8 @@
   </div>
 </dialog>
 
-<dialog id="config-dialog">
-  <h2>Configure Camera</h2>
+<dialog id="config-dialog" aria-labelledby="config-dlg-title">
+  <h2 id="config-dlg-title">Configure Camera</h2>
   <p id="config-cam-name" class="sub" style="margin-bottom:14px">Camera Configuration</p>
   <form id="config-form" method="dialog">
     <div class="form-group">
@@ -676,8 +702,8 @@
   </form>
 </dialog>
 
-<dialog id="telegram-dialog">
-  <h2>Telegram Notification Bot</h2>
+<dialog id="telegram-dialog" aria-labelledby="tg-dlg-title">
+  <h2 id="tg-dlg-title">Telegram Notification Bot</h2>
   <p class="sub">Configure Telegram alerts for camera drops and storage warnings</p>
   <form id="telegram-form">
     <div class="form-group">
@@ -695,13 +721,13 @@
   </form>
 </dialog>
 
-<dialog id="event-dialog" style="max-width:720px;padding:20px;">
+<dialog id="event-dialog" aria-labelledby="lightbox-title" style="max-width:720px;padding:20px;">
   <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
     <h2 id="lightbox-title">Activity Snapshot</h2>
-    <button class="btn sq sm" id="lightbox-close"><svg class="ico"><use href="#i-cross"/></svg></button>
+    <button class="btn sq sm" id="lightbox-close" aria-label="Close snapshot preview"><svg class="ico"><use href="#i-cross"/></svg></button>
   </div>
   <div style="position:relative;background:#000;border-radius:14px;overflow:hidden;aspect-ratio:16/9;display:flex;align-items:center;justify-content:center;">
-    <img id="lightbox-img" style="width:100%;height:100%;object-fit:contain;" alt="Detection snapshot" />
+    <img id="lightbox-img" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" style="width:100%;height:100%;object-fit:contain;" alt="Detection snapshot" />
     <canvas id="lightbox-canvas" style="position:absolute;inset:0;width:100%;height:100%;pointer-events:none;"></canvas>
   </div>
   <p id="lightbox-details" class="sub" style="margin-top:12px;font-family:var(--mono);"></p>
@@ -719,7 +745,7 @@
   </div>
 </dialog>
 
-<dialog id="auth-dialog" style="max-width:420px;width:92vw;">
+<dialog id="auth-dialog" aria-labelledby="auth-dlg-title" style="max-width:420px;width:92vw;">
   <h2 id="auth-dlg-title">CamHUB Sign In</h2>
   <p id="auth-dlg-sub" class="sub" style="margin-bottom:14px">Authenticate with your server-verified Admin or Viewer account.</p>
   <form id="auth-form">
@@ -753,6 +779,6 @@
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
 <!-- Application Logic -->
-<script src="app.js?v=6.1"></script>
+<script src="app.js?v=6.3"></script>
 </body>
 </html>

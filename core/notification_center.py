@@ -129,8 +129,11 @@ class NotificationCenter:
             try:
                 with open(self.storage_file, "r", encoding="utf-8") as f:
                     content = f.read().strip()
-                    if content:
-                        self.notifications = json.load(f)
+                if content:
+                    parsed = json.loads(content)
+                    self.notifications = parsed if isinstance(parsed, list) else []
+                else:
+                    self.notifications = []
             except Exception as e:
                 logger.error(f"[NOTIF] Error reading notifications index: {e}")
                 self.notifications = []
@@ -141,7 +144,7 @@ class NotificationCenter:
         """Atomically persist notifications to disk."""
         with self.lock:
             try:
-                tmp_file = f"{self.storage_file}.tmp.{os.getpid()}"
+                tmp_file = f"{self.storage_file}.tmp.{os.getpid()}.{threading.get_ident()}"
                 with open(tmp_file, "w", encoding="utf-8") as f:
                     json.dump(self.notifications, f, indent=2)
                 for _ in range(3):
@@ -452,6 +455,10 @@ class NotificationCenter:
         t = title or default_titles.get(category, f"Simulated {category}")
         m = message or default_msgs.get(category, "Simulated test event for validation.")
         action_url = f"#cam-{camera_id}" if category != "storage_warning" else "#playback"
+
+        cat_min = self.get_config().get("categories", {}).get(category, {}).get("minSeverity", "info")
+        if SEVERITY_LEVELS.get(severity, 1) < SEVERITY_LEVELS.get(cat_min, 1):
+            severity = cat_min
 
         return self.notify(
             category=category,
