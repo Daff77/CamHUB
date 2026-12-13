@@ -11,6 +11,7 @@
   let authSetupRequired = false;
   let recordingFilterCid = '';
   let activeTabIndex = 0;
+  let dashboardPreviewUpdatedAt = 0;
   let editingCamId = null;
 
   // --- Core State & Camera Fleet Definition ---
@@ -480,102 +481,77 @@
 
   const BLANK_STREAM_PIXEL = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
 
-  // Stream lifecycle & error handling (prevents HTTP/1.1 6-socket exhaustion)
+  // Each visible player gets one request until its first frame, error, or timeout.
   function detachStreamImg(img) {
-    if (!img) return;
-    if (img._retryTimer) {
-      clearTimeout(img._retryTimer);
-      img._retryTimer = null;
-    }
-    const cur = img.getAttribute('src');
-    if (cur && cur !== BLANK_STREAM_PIXEL) {
-      img.src = BLANK_STREAM_PIXEL;
-    }
+    clearTimeout(img._retryTimer);
+    clearTimeout(img._streamLoadTimer);
+    img._retryTimer = null;
+    img._streamLoadTimer = null;
+    if (!isBlankStreamSrc(img.getAttribute('src'))) img.src = BLANK_STREAM_PIXEL;
   }
 
-  function attachStreamImg(img, forceBust = false) {
-    if (!img || !isAuthenticated) return;
+  function isActiveStreamImg(img) {
+    return img.isConnected && isAuthenticated && activeTabIndex === 0 && !img.closest('[hidden]');
+  }
+
+  function attachStreamImg(img, forceBust = false, requestTime = Date.now()) {
+    if (!img || !isActiveStreamImg(img)) return;
     const base = img.dataset.streamSrc;
     if (!base) return;
-    const currentSrc = img.getAttribute('src');
-    if (!currentSrc || currentSrc === BLANK_STREAM_PIXEL || forceBust) {
-      const cleanBase = base.split('?')[0];
-      img.src = `${cleanBase}?_r=${Date.now()}`;
-    }
+    if (!forceBust && (img._retryTimer || !isBlankStreamSrc(img.getAttribute('src')))) return;
+
+    detachStreamImg(img);
+    if (img.naturalWidth <= 1) setStreamFrameVisible(img, false);
+    img.src = `${base.split('?')[0]}?_r=${requestTime}`;
+    img._streamLoadTimer = setTimeout(() => {
+      img._streamLoadTimer = null;
+      if (img.currentSrc !== img.src || img.naturalWidth <= 1) handleStreamFailure(img);
+    }, 8000);
   }
 
   function syncActiveStreams(forceBust = false, targetCid = null) {
-    if (!isAuthenticated || activeTabIndex !== 0) {
-      $$('img.mjpeg-stream').forEach(detachStreamImg);
-      return;
-    }
-    const isGrid = $('#layouts button[data-l="grid"]')?.getAttribute('aria-pressed') === 'true';
-    if (isGrid) {
-      $$('#stage img.mjpeg-stream').forEach(detachStreamImg);
-      $$('#cams img.mjpeg-stream').forEach((img) => {
-        const cid = img.dataset.cid;
-        if (!targetCid || cid === targetCid) {
-          attachStreamImg(img, forceBust);
-        }
-      });
-    } else {
-      $$('#cams img.mjpeg-stream').forEach(detachStreamImg);
-      $$('#stage img.mjpeg-stream').forEach((img) => {
-        const cid = img.dataset.cid;
-        if (!targetCid || cid === targetCid) {
-          attachStreamImg(img, forceBust);
-        }
-      });
-    }
+    const images = $$('img.mjpeg-stream');
+    const requestTime = Date.now();
+    // Release the previous layout's sockets before opening the next layout's feeds.
+    images.forEach((img) => {
+      if (!isActiveStreamImg(img)) detachStreamImg(img);
+    });
+    images.forEach((img) => {
+      if (!targetCid || img.dataset.cid === targetCid) attachStreamImg(img, forceBust, requestTime);
+    });
   }
 
   function isBlankStreamSrc(src) {
-    return !src || src === BLANK_STREAM_PIXEL || src.startsWith('data:image/gif');
+    return !src || src === BLANK_STREAM_PIXEL;
   }
 
-  window.handleStreamError = function(img, cid, msgId) {
-    if (!img) return;
-    const curSrc = img.getAttribute('src') || '';
-    if (isBlankStreamSrc(curSrc)) {
-      return;
-    }
-    img.style.display = 'none';
-    const m = document.getElementById(msgId);
-    if (m) m.style.display = 'flex';
+  function setStreamFrameVisible(img, visible) {
+    img.style.display = visible ? 'block' : 'none';
+    const message = img.parentElement?.querySelector('.msg-box');
+    if (message) message.style.display = visible ? 'none' : 'flex';
+  }
 
-    // Never retry when logged out, on another tab, or inside a hidden container
-    if (!isAuthenticated || activeTabIndex !== 0 || img.closest('[hidden]')) {
-      return;
-    }
-
-    if (!img._retryTimer) {
+  function handleStreamFailure(img) {
+    if (!isActiveStreamImg(img) || isBlankStreamSrc(img.getAttribute('src'))) return;
+    detachStreamImg(img);
+    setStreamFrameVisible(img, false);
+    const cam = cams.find((c) => c.id === img.dataset.cid);
+    if (cam && (cam.checks?.feedAlive || cam.s === 'healthy' || cam.s === 'recovering')) {
       img._retryTimer = setTimeout(() => {
         img._retryTimer = null;
-        if (!isAuthenticated || activeTabIndex !== 0 || img.closest('[hidden]')) return;
-        const cam = cams.find((x) => x.id === cid);
-        if (cam && (cam.running || cam.s === 'healthy' || cam.s === 'recovering')) {
-          const base = img.dataset.streamSrc || cam.streamUrl;
-          const cleanBase = base.split('?')[0];
-          img.src = `${cleanBase}?_r=${Date.now()}`;
-        }
+        attachStreamImg(img);
       }, 3500);
     }
-  };
+  }
 
-  window.handleStreamLoad = function(img, cid, msgId) {
-    if (!img) return;
-    const curSrc = img.getAttribute('src') || '';
-    // Ignore the 1x1 blank GIF used to abort idle MJPEG sockets
-    if (isBlankStreamSrc(curSrc)) {
-      return;
-    }
-    img.style.display = 'block';
-    const m = document.getElementById(msgId);
-    if (m) m.style.display = 'none';
-    if (img._retryTimer) {
-      clearTimeout(img._retryTimer);
-      img._retryTimer = null;
-    }
+  window.handleStreamError = handleStreamFailure;
+
+  window.handleStreamLoad = function(img, cid) {
+    if (!isActiveStreamImg(img) || isBlankStreamSrc(img.getAttribute('src')) ||
+        img.currentSrc !== img.src || img.naturalWidth <= 1) return;
+    clearTimeout(img._streamLoadTimer);
+    img._streamLoadTimer = null;
+    setStreamFrameVisible(img, true);
     if (window.applyCameraRatio) window.applyCameraRatio(img, cid);
   };
 
@@ -690,7 +666,7 @@
     const isCam1 = c.id === 'v380-1';
     const thumbStyle = isCam1 ? 'position:absolute; inset:0; width:100% !important; height:100% !important; object-fit:cover !important; object-position:top center !important;' : 'position:absolute; inset:0; width:100% !important; height:100% !important; object-fit:cover !important; object-position:center !important;';
     const imgMarkup = isAuthenticated ? `
-        <img class="thumb-snap" data-cid="${escapeHtml(c.id)}" data-snap-src="${escapeHtml(snapUrl)}" src="${escapeHtml(snapUrl)}?t=${Date.now()}" alt="${escapeHtml(c.n)}" 
+        <img class="thumb-snap" data-cid="${escapeHtml(c.id)}" data-snap-src="${escapeHtml(snapUrl)}" loading="lazy" src="${escapeHtml(snapUrl)}?t=${Date.now()}" alt="${escapeHtml(c.n)}"
           style="${thumbStyle}"
           onerror="this.style.display='none'; if(this.nextElementSibling) this.nextElementSibling.style.display='block';" 
           onload="this.style.display='block'; if(this.nextElementSibling) this.nextElementSibling.style.display='none';" />
@@ -1234,6 +1210,7 @@
 
   // --- Live View Rendering ---
   function live() {
+    $$('img.mjpeg-stream').forEach(detachStreamImg);
     const c = cams[sel] || cams[0], s = ST[c.s] || ST.degraded;
     const stage = $('#stage');
     const isHealthy = isAuthenticated && (c.s === 'healthy' || (c.checks && c.checks.feedAlive));
@@ -1553,23 +1530,8 @@
     tick();
   }
 
-  function refreshImgSrc(img, baseUrl) {
-    if (!img || !baseUrl || !isAuthenticated) return;
-    const cleanBase = baseUrl.split('?')[0];
-    img.src = `${cleanBase}?_r=${Date.now()}`;
-  }
-
   function reloadAllStreams(targetCid) {
     syncActiveStreams(true, targetCid || null);
-  }
-
-  function streamImgNeedsAttach(img, msgEl) {
-    if (!img) return false;
-    const curSrc = img.getAttribute('src') || '';
-    if (isBlankStreamSrc(curSrc)) return true;
-    if (img.style.display === 'none' || img.naturalWidth <= 1) return true;
-    if (msgEl && msgEl.style.display !== 'none') return true;
-    return false;
   }
 
   function updateLiveStats() {
@@ -1577,30 +1539,21 @@
     const s = ST[c.s] || ST.degraded;
     const isGrid = $('#layouts button[data-l="grid"]')?.getAttribute('aria-pressed') === 'true';
 
-    // Auto-restore streams in Focus or Split mode whenever Live View is visible
-    if (activeTabIndex === 0 && !isGrid) {
-      $$('#stage img.mjpeg-stream').forEach((stageImg) => {
-        const scid = stageImg.dataset.cid || c.id;
-        const camObj = cams.find((x) => x.id === scid) || c;
-        const isAlive = isAuthenticated && (camObj.s === 'healthy' || camObj.s === 'recovering' || (camObj.checks && camObj.checks.feedAlive));
-        const stageMsg = stageImg.parentElement?.querySelector('.msg-box');
-        if (isAlive && streamImgNeedsAttach(stageImg, stageMsg)) {
-          stageImg.style.display = 'block';
-          if (stageMsg) stageMsg.style.display = 'none';
-          attachStreamImg(stageImg, true);
+    if (isAuthenticated && activeTabIndex === 0) {
+      const requestTime = Date.now();
+      $$('img.mjpeg-stream').forEach((img) => {
+        const cam = cams.find((item) => item.id === img.dataset.cid);
+        if (cam && (cam.checks?.feedAlive || cam.s === 'healthy' || cam.s === 'recovering')) {
+          attachStreamImg(img, false, requestTime);
         }
       });
+    }
 
-      // Refresh failed or empty sidebar snapshot thumbnails when camera becomes alive
-      $$('.side .thumb-snap').forEach((thumbImg) => {
-        const tcid = thumbImg.dataset.cid;
-        const camObj = cams.find((x) => x.id === tcid);
-        const isAlive = isAuthenticated && camObj && (camObj.s === 'healthy' || camObj.s === 'recovering' || (camObj.checks && camObj.checks.feedAlive));
-        if (isAlive && (thumbImg.style.display === 'none' || thumbImg.naturalWidth <= 1)) {
-          const snapBase = thumbImg.dataset.snapSrc;
-          if (snapBase) {
-            thumbImg.src = `${snapBase.split('?')[0]}?t=${Date.now()}`;
-          }
+    if (isAuthenticated && activeTabIndex === 0 && !isGrid) {
+      $$('.side .thumb-snap').forEach((img) => {
+        const cam = cams.find((item) => item.id === img.dataset.cid);
+        if (cam?.checks?.feedAlive && img.complete && img.naturalWidth === 0) {
+          img.src = `${img.dataset.snapSrc}?t=${Date.now()}`;
         }
       });
     }
@@ -1642,17 +1595,6 @@
         }
         const resTag = cardEl.querySelector('.res-tag');
         if (resTag && cam.resolution) resTag.textContent = cam.resolution;
-
-        if (activeTabIndex === 0 && isGrid) {
-          const streamImg = cardEl.querySelector('.mjpeg-stream');
-          const msgBox = cardEl.querySelector('.msg-box');
-          const isCamAlive = isAuthenticated && (cam.s === 'healthy' || cam.s === 'recovering' || (cam.checks && cam.checks.feedAlive));
-          if (isCamAlive && streamImgNeedsAttach(streamImg, msgBox)) {
-            streamImg.style.display = 'block';
-            if (msgBox) msgBox.style.display = 'none';
-            attachStreamImg(streamImg, true);
-          }
-        }
       }
     });
   }
@@ -1676,7 +1618,17 @@
     if ($('#hcount')) $('#hcount').innerHTML = `<i class="dot ${d || o ? 'warn-t' : 'good-t'}"></i>${h} healthy · ${d} degraded · ${o} offline`;
 
     const prev = $('#prev');
-    if (prev) prev.innerHTML = cams.map((c, i) => thumb(c, i, null, 'data-prev')).join('');
+    if (prev && activeTabIndex === 1) {
+      const previewKey = JSON.stringify([isAuthenticated, cams.map((c) => [c.id, c.n, c.s, c.snapshotUrl])]);
+      const now = Date.now();
+      const refreshDue = now - dashboardPreviewUpdatedAt >= 10000 &&
+        [...prev.querySelectorAll('.thumb-snap')].every((img) => img.complete);
+      if (prev.dataset.previewKey !== previewKey || refreshDue) {
+        prev.dataset.previewKey = previewKey;
+        dashboardPreviewUpdatedAt = now;
+        prev.innerHTML = cams.map((c, i) => thumb(c, i, null, 'data-prev')).join('');
+      }
+    }
 
     const pickEl = $('#pick');
     if (pickEl && pickEl.children.length === 0) {
@@ -1981,7 +1933,10 @@
       syncActiveStreams(false, null);
     }
 
-    if (i === 0) live();
+    if (i === 0) {
+      if ($('#stage')?.firstElementChild) syncActiveStreams();
+      else live();
+    }
     if (i === 1) { dash(); setTimeout(drawFps, 100); }
     if (i === 2 && isAuthenticated) loadRecordings();
     if (i === 3 && isAuthenticated) loadEvents();
@@ -3302,7 +3257,6 @@
   async function hydrateInitialWorkspaceData() {
     await syncCameraFleetFromServer();
     live();
-    syncActiveStreams(true, null);
     await pollBackendHealth();
     loadEvents().catch(() => {});
     loadNotifications().catch(() => {});
