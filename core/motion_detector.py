@@ -7,6 +7,7 @@ detection zones (ROI), snapshot capture, event metadata indexing, and retention 
 import os
 import io
 import sys
+import copy
 import time
 import json
 import glob
@@ -24,6 +25,8 @@ from core.media_index import (
     get_index_lock,
     read_json_index,
     atomic_write_json_index,
+    to_rel_posix_path,
+    resolve_media_path,
     safe_remove_media_file,
 )
 
@@ -41,10 +44,37 @@ DEFAULT_MOTION_CONFIG = {
     "maxMotionAreaPercent": 65.0,     # Above 65% is global lighting switch
     "cooldownSeconds": 15.0,          # Cooldown between saved events
     "minEventDurationSeconds": 0.6,   # Sustained motion confirmation
+    "autoTriggerRecording": False,
+    "motionClipDurationSeconds": 30,
     "retentionDays": 7,
     "maxStorageMb": 1000.0,
     "cameras": {}                     # Per-camera threshold overrides
 }
+
+
+def normalize_roi_bounds(roi: Any) -> Optional[Tuple[float, float, float, float]]:
+    """Normalize either [x1, y1, x2, y2] or {x, y, width, height} into clamped (x1, y1, x2, y2)."""
+    if roi is None:
+        return None
+    try:
+        if isinstance(roi, dict):
+            x1 = float(roi.get("x", 0.0))
+            y1 = float(roi.get("y", 0.0))
+            x2 = x1 + float(roi.get("width", 1.0))
+            y2 = y1 + float(roi.get("height", 1.0))
+        elif isinstance(roi, (list, tuple)) and len(roi) == 4:
+            x1, y1, x2, y2 = (float(roi[0]), float(roi[1]), float(roi[2]), float(roi[3]))
+        else:
+            return None
+        x1 = max(0.0, min(1.0, x1))
+        y1 = max(0.0, min(1.0, y1))
+        x2 = max(0.0, min(1.0, x2))
+        y2 = max(0.0, min(1.0, y2))
+        if x2 <= x1 or y2 <= y1:
+            return None
+        return (x1, y1, x2, y2)
+    except (ValueError, TypeError):
+        return None
 
 class CameraMotionTracker:
     """Tracks running background model and evaluates motion for a single camera."""
@@ -79,28 +109,31 @@ class CameraMotionTracker:
         self.last_sample_time = now
         self.processed_frames += 1
 
-        w = self.config.get("analysisWidth", 320)
-        h = self.config.get("analysisHeight", 180)
+        w = max(16, int(self.config.get("analysisWidth", 320) or 320))
+        h = max(16, int(self.config.get("analysisHeight", 180) or 180))
         thresh = self.config.get("motionThreshold", 25.0)
         min_pct = self.config.get("minMotionAreaPercent", 1.5)
         max_pct = self.config.get("maxMotionAreaPercent", 65.0)
         cooldown = self.config.get("cooldownSeconds", 15.0)
         min_dur = self.config.get("minEventDurationSeconds", 0.6)
-        roi = self.config.get("roi")  # optional [x1, y1, x2, y2] in 0.0-1.0
+        roi_bounds = normalize_roi_bounds(self.config.get("roi"))
 
         try:
             # 1. Decode & Downscale
             img = Image.open(io.BytesIO(jpeg_bytes)).convert("L")
             orig_w, orig_h = img.size
+            if orig_w <= 0 or orig_h <= 0:
+                return False, None
             if img.size != (w, h):
                 img = img.resize((w, h), Image.Resampling.BILINEAR)
             arr = np.asarray(img, dtype=np.float32)
         except Exception:
             return False, None
 
-        # 2. Initialize or Update Adaptive Background Model
-        if self.background_model is None:
+        # 2. Initialize or Reset Adaptive Background Model when shape changes
+        if self.background_model is None or self.background_model.shape != arr.shape:
             self.background_model = arr.copy()
+            self.motion_start_time = None
             self.last_proc_duration_ms = (time.perf_counter() - t_start) * 1000
             return False, None
 
@@ -108,11 +141,15 @@ class CameraMotionTracker:
         delta = np.abs(arr - self.background_model)
 
         # 4. Optional Region of Interest (ROI) Mask
-        if roi and len(roi) == 4:
-            x1 = int(roi[0] * w)
-            y1 = int(roi[1] * h)
-            x2 = int(roi[2] * w)
-            y2 = int(roi[3] * h)
+        roi_offset_x = 0
+        roi_offset_y = 0
+        if roi_bounds is not None:
+            x1 = max(0, min(w - 1, int(roi_bounds[0] * w)))
+            y1 = max(0, min(h - 1, int(roi_bounds[1] * h)))
+            x2 = max(x1 + 1, min(w, int(roi_bounds[2] * w)))
+            y2 = max(y1 + 1, min(h, int(roi_bounds[3] * h)))
+            roi_offset_x = x1
+            roi_offset_y = y1
             roi_delta = delta[y1:y2, x1:x2]
             total_eval_pixels = (x2 - x1) * (y2 - y1)
             motion_mask = roi_delta > thresh
@@ -137,18 +174,18 @@ class CameraMotionTracker:
         has_motion = score_pct >= min_pct
 
         if has_motion:
-            # Compute bounding box of motion
+            # Compute bounding box of motion offset back into full frame coordinates
             y_indices, x_indices = np.where(motion_mask)
             if len(x_indices) > 0 and len(y_indices) > 0:
-                bx_min = round(float(np.min(x_indices)) / w, 3)
-                by_min = round(float(np.min(y_indices)) / h, 3)
-                bx_max = round(float(np.max(x_indices)) / w, 3)
-                by_max = round(float(np.max(y_indices)) / h, 3)
+                bx_min = round(float(roi_offset_x + np.min(x_indices)) / w, 3)
+                by_min = round(float(roi_offset_y + np.min(y_indices)) / h, 3)
+                bx_max = round(float(roi_offset_x + np.max(x_indices)) / w, 3)
+                by_max = round(float(roi_offset_y + np.max(y_indices)) / h, 3)
                 bbox = {
                     "x": bx_min,
                     "y": by_min,
-                    "width": round(bx_max - bx_min, 3),
-                    "height": round(by_max - by_min, 3)
+                    "width": round(max(0.0, bx_max - bx_min), 3),
+                    "height": round(max(0.0, by_max - by_min), 3)
                 }
             else:
                 bbox = {"x": 0.0, "y": 0.0, "width": 1.0, "height": 1.0}
@@ -194,18 +231,25 @@ class CameraMotionTracker:
 class MotionDetectorService:
     """Fleet-wide motion detection supervisor, event indexer, and retention service."""
 
-    def __init__(self, config_provider, base_dir: str = None):
+    def __init__(
+        self,
+        config_provider,
+        base_dir: str = None,
+        recording_manager=None,
+        storage_manager=None,
+    ):
         self.config_provider = config_provider
         self.base_dir = os.path.abspath(base_dir or BASE_DIR)
+        self.recording_manager = recording_manager
+        self.storage_manager = storage_manager
         self.trackers = {}
         self.running = False
         self.worker_thread = None
+        self._stop_event = threading.Event()
 
-        cfg = (self.config_provider() or {}).get("motionDetection", {})
-        self.config = dict(DEFAULT_MOTION_CONFIG)
-        self.config.update(cfg)
-
-        self.storage_dir = os.path.join(self.base_dir, "events")
+        self.config = self._get_motion_config()
+        storage_rel = self.config.get("storagePath") or "events"
+        self.storage_dir = os.path.abspath(os.path.join(self.base_dir, str(storage_rel)))
         os.makedirs(self.storage_dir, exist_ok=True)
         self.index_file = os.path.join(self.storage_dir, "events_index.json")
         self.lock = get_index_lock(self.index_file)
@@ -224,12 +268,26 @@ class MotionDetectorService:
         self.ai_worker = None
         self._init_ai()
 
+    def attach_managers(self, recording_manager=None, storage_manager=None) -> None:
+        if recording_manager is not None:
+            self.recording_manager = recording_manager
+        if storage_manager is not None:
+            self.storage_manager = storage_manager
+
+    def _get_motion_config(self) -> Dict[str, Any]:
+        full_cfg = self.config_provider() or {}
+        raw = full_cfg.get("motionDetection") if isinstance(full_cfg.get("motionDetection"), dict) else {}
+        merged = dict(DEFAULT_MOTION_CONFIG)
+        merged.update(raw)
+        self.config = merged
+        return merged
+
     def _init_ai(self):
         """Initialize decoupled AI object detector with DirectML/CPU fallback."""
         try:
             from core.ai_detector import LocalObjectDetector, AIObjectDetectorWorker
-            full_cfg = self.config_provider()
-            ai_cfg = full_cfg.get("aiDetection", {})
+            full_cfg = self.config_provider() or {}
+            ai_cfg = full_cfg.get("aiDetection") if isinstance(full_cfg.get("aiDetection"), dict) else {}
             if ai_cfg.get("enabled", True):
                 provider = ai_cfg.get("provider", "auto")
                 model_path = ai_cfg.get("modelPath")
@@ -255,14 +313,15 @@ class MotionDetectorService:
 
     def _get_camera_ai_config(self, camera_id: str) -> dict:
         """Resolve per-camera AI overrides from config."""
-        full_cfg = self.config_provider()
-        ai_cfg = full_cfg.get("aiDetection", {})
-        cam_overrides = ai_cfg.get("cameras", {}).get(camera_id, {})
+        full_cfg = self.config_provider() or {}
+        ai_cfg = full_cfg.get("aiDetection") if isinstance(full_cfg.get("aiDetection"), dict) else {}
+        cams_ai = ai_cfg.get("cameras") if isinstance(ai_cfg.get("cameras"), dict) else {}
+        cam_overrides = cams_ai.get(camera_id) if isinstance(cams_ai.get(camera_id), dict) else {}
 
         # Also check camera object directly in "cameras" list
-        cams = full_cfg.get("cameras", [])
-        cam_obj = next((c for c in cams if c.get("id") == camera_id), {})
-        inline_overrides = cam_obj.get("aiDetection", {})
+        cams = full_cfg.get("cameras") if isinstance(full_cfg.get("cameras"), list) else []
+        cam_obj = next((c for c in cams if isinstance(c, dict) and c.get("id") == camera_id), {})
+        inline_overrides = cam_obj.get("aiDetection") if isinstance(cam_obj.get("aiDetection"), dict) else {}
 
         merged = {
             "enabled": ai_cfg.get("enabled", True),
@@ -304,7 +363,9 @@ class MotionDetectorService:
             if self.running:
                 return
             self.running = True
-            self._sync_trackers()
+            self._stop_event.clear()
+        self._sync_trackers()
+        with self.lock:
             self.worker_thread = threading.Thread(target=self._run_loop, daemon=True, name="MotionWorker")
             self.worker_thread.start()
             print(f"[MOTION] Motion Detection & Event Timeline active. Storage: {self.storage_dir}", flush=True)
@@ -312,6 +373,11 @@ class MotionDetectorService:
     def stop(self):
         with self.lock:
             self.running = False
+            self._stop_event.set()
+            wt = self.worker_thread
+            self.worker_thread = None
+        if wt and wt is not threading.current_thread() and wt.is_alive():
+            wt.join(timeout=2.5)
         if self.ai_worker:
             self.ai_worker.stop()
         self.save_index()
@@ -341,14 +407,18 @@ class MotionDetectorService:
                 print(f"[MOTION] Error saving event index: {e}", file=sys.stderr)
 
     def _sync_trackers(self):
-        cfg = self.config_provider()
-        global_motion_cfg = cfg.get("motionDetection", {})
-        cameras = cfg.get("cameras", [])
+        cfg = self.config_provider() or {}
+        global_motion_cfg = cfg.get("motionDetection") if isinstance(cfg.get("motionDetection"), dict) else {}
+        cameras = cfg.get("cameras") if isinstance(cfg.get("cameras"), list) else []
 
         with self.lock:
             active_ids = set()
             for cam in cameras:
+                if not isinstance(cam, dict):
+                    continue
                 cid = cam.get("id")
+                if not cid:
+                    continue
                 name = cam.get("name", cid)
                 port = cam.get("port", 8080)
                 snap_path = cam.get("snapshotPath") or (f"/api/cameras/{cid}/snapshot" if cam.get("type") == "okam" else "/snapshot")
@@ -357,12 +427,13 @@ class MotionDetectorService:
 
                 merged_cfg = dict(DEFAULT_MOTION_CONFIG)
                 merged_cfg.update(global_motion_cfg)
-                if "motionDetection" in cam:
+                if isinstance(cam.get("motionDetection"), dict):
                     merged_cfg.update(cam["motionDetection"])
 
                 if cid not in self.trackers:
                     self.trackers[cid] = CameraMotionTracker(cid, name, snapshot_url, merged_cfg)
                 else:
+                    self.trackers[cid].name = name
                     self.trackers[cid].snapshot_url = snapshot_url
                     self.trackers[cid].config = merged_cfg
 
@@ -401,7 +472,7 @@ class MotionDetectorService:
             print(f"[MOTION] Failed to write snapshot: {e}", file=sys.stderr)
             return
 
-        rel_path = os.path.relpath(img_path, self.base_dir).replace("\\", "/")
+        rel_path = to_rel_posix_path(self.base_dir, img_path, fallback_root=self.storage_dir)
 
         event_record = {
             "id": evt_id,
@@ -427,6 +498,16 @@ class MotionDetectorService:
         self.save_index()
         print(f"[MOTION] Event captured: {evt_id} ({event_data['cameraName']}, score: {event_data['score']}%)", flush=True)
 
+        # Auto-trigger isolated motion clip recording if configured and not already continuously recording
+        motion_cfg = self._get_motion_config()
+        if self.recording_manager is not None and motion_cfg.get("autoTriggerRecording"):
+            try:
+                if cid not in self.recording_manager.get_active_camera_ids():
+                    clip_dur = max(1, int(motion_cfg.get("motionClipDurationSeconds", 30) or 30))
+                    self.recording_manager.trigger_motion_recording(cid, duration=clip_dur)
+            except Exception as rec_err:
+                print(f"[MOTION] Auto-trigger recording error for '{cid}': {rec_err}", file=sys.stderr)
+
         # Dispatch non-blocking to decoupled AI Object Detection Worker
         if self.ai_worker and self.ai_worker.running:
             cam_ai = self._get_camera_ai_config(cid)
@@ -441,15 +522,17 @@ class MotionDetectorService:
                 })
 
     def _run_loop(self):
-        while self.running:
-            t_loop = time.time()
+        next_retention_at = time.monotonic() + 60.0
+        while self.running and not self._stop_event.is_set():
             try:
                 self._sync_trackers()
+                motion_cfg = self._get_motion_config()
                 with self.lock:
                     trackers_list = list(self.trackers.values())
 
                 for tracker in trackers_list:
-                    # Non-blocking snapshot fetch
+                    if not self.running or self._stop_event.is_set():
+                        break
                     jpeg_bytes = self._fetch_snapshot(tracker.snapshot_url)
                     if jpeg_bytes and len(jpeg_bytes) > 200:
                         self.frame_counter += 1
@@ -464,20 +547,25 @@ class MotionDetectorService:
                     self.frame_counter = 0
                     self.last_fps_calc_time = time.time()
 
-                # Retention purge check every 60s
-                if int(t_loop) % 60 == 0:
+                # Monotonic 60s retention cadence
+                now_mono = time.monotonic()
+                if now_mono >= next_retention_at:
+                    next_retention_at = now_mono + 60.0
                     self.enforce_retention_policy()
 
-                # Sleep to maintain sampling interval
-                interval = self.config.get("samplingIntervalSeconds", 0.5)
-                time.sleep(interval)
-            except Exception as e:
-                time.sleep(1.0)
+                interval = max(0.05, float(motion_cfg.get("samplingIntervalSeconds", 0.5) or 0.5))
+                self._stop_event.wait(interval)
+            except Exception:
+                self._stop_event.wait(1.0)
 
     def enforce_retention_policy(self):
-        """Purges event snapshots older than retentionDays or exceeding maxStorageMb."""
-        retention_days = self.config.get("retentionDays", 7)
-        max_storage_mb = self.config.get("maxStorageMb", 1000.0)
+        """Purges event snapshots via shared storage manager when attached, or standalone age/size retention."""
+        if self.storage_manager is not None:
+            return self.storage_manager.evaluate_retention(dry_run=False)
+
+        motion_cfg = self._get_motion_config()
+        retention_days = motion_cfg.get("retentionDays", 7)
+        max_storage_mb = motion_cfg.get("maxStorageMb", 1000.0)
         now_ts = time.time()
         max_age_sec = retention_days * 86400
 
@@ -520,6 +608,10 @@ class MotionDetectorService:
         rel = item.get("snapshotPath")
         if not rel:
             return True, None
+        if self.storage_manager is not None:
+            full_path = rel if os.path.isabs(rel) else os.path.join(self.base_dir, rel)
+            if self.storage_manager.playback_locks.is_path_locked(full_path, rel, item.get("id") or ""):
+                return False, "Snapshot is currently protected by an active read lease"
         can_unindex, _, err = safe_remove_media_file(self.base_dir, self.storage_dir, rel)
         return can_unindex, err
 
@@ -563,7 +655,7 @@ class MotionDetectorService:
         rel_path = evt.get("snapshotPath")
         if not rel_path:
             return None
-        full_path = sanitize_path(self.base_dir, os.path.join(self.base_dir, rel_path))
+        full_path = resolve_media_path(self.base_dir, rel_path, self.storage_dir)
         if not os.path.exists(full_path):
             return None
 
@@ -607,12 +699,13 @@ class MotionDetectorService:
             items = [i for i in items if (i.get("primaryCategory") or "").lower() == cat_lower or any(d.get("category", "").lower() == cat_lower for d in i.get("detectedObjects", []))]
 
         items.sort(key=lambda x: x.get("timestamp", 0), reverse=True)
-        return items[:limit]
+        return copy.deepcopy(items[:limit])
 
-    def get_event(self, event_id: str) -> dict:
+    def get_event(self, event_id: str) -> Optional[dict]:
         self.load_index()
         with self.lock:
-            return self.index.get(event_id)
+            item = self.index.get(event_id)
+            return copy.deepcopy(item) if item else None
 
     def get_stats(self) -> dict:
         self.load_index()

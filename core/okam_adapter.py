@@ -7,6 +7,7 @@ and full backward compatibility with legacy single-camera endpoints.
 
 import sys
 import time
+import math
 import queue
 import subprocess
 import threading
@@ -16,22 +17,21 @@ import os
 import re
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from collections import deque
+from typing import Optional
 from urllib.parse import parse_qs, urlparse
 
 _ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _ROOT_DIR not in sys.path:
     sys.path.insert(0, _ROOT_DIR)
 
-from core.env_config import load_dotenv_file, load_json_config_with_env
-
-load_dotenv_file(os.path.join(_ROOT_DIR, ".env"), override=False)
+from core.env_config import get_effective_environ, load_json_config_with_env
+from core.credential_redaction import redact_text, sanitize_url_credentials
+from core.camera_config import get_rtsp_argument
 
 
 def sanitize_rtsp_url(url: str) -> str:
     """Masks credentials in RTSP URL for secure logging and telemetry exposure."""
-    if not url:
-        return ""
-    return re.sub(r"://([^:]+):([^@]+)@", r"://\1:***@", url)
+    return redact_text(url) if isinstance(url, str) and ("?" in url or " " in url) else sanitize_url_credentials(url)
 
 
 def extract_jpeg_dimensions(jpeg_bytes: bytes):
@@ -65,6 +65,11 @@ def extract_jpeg_dimensions(jpeg_bytes: bytes):
     return None
 
 
+MAX_STREAM_BUFFER_BYTES = 4 * 1024 * 1024
+MAX_FRAME_BYTES = 2 * 1024 * 1024
+DEFAULT_FRAME_FRESHNESS_SECONDS = 5.0
+
+
 class CameraStreamWorker:
     """Independent RTSP-to-MJPEG stream worker and frame buffer for a single camera."""
 
@@ -81,6 +86,8 @@ class CameraStreamWorker:
         self.running = False
         self.subscribers = set()
         self.lock = threading.Lock()
+        self._lifecycle_lock = threading.RLock()
+        self._generation = 0
         self.latest_frame = None
         self.latest_frame_time = 0.0
         self.total_frames = 0
@@ -101,24 +108,11 @@ class CameraStreamWorker:
         with self.lock:
             self.subscribers.discard(callback)
 
-    def start(self):
-        with self.lock:
-            if self.running:
-                return
-            self.running = True
-            self.status = "reconnecting"
-            self.worker_thread = threading.Thread(
-                target=self._run_ffmpeg,
-                daemon=True,
-                name=f"okam-worker-{self.camera_id}"
-            )
-            self.worker_thread.start()
-
-    def _terminate_process(self):
-        proc = self.process
-        self.process = None
-        if proc:
-            try:
+    def _terminate_process_obj(self, proc):
+        if not proc:
+            return
+        try:
+            if proc.poll() is None:
                 proc.terminate()
                 try:
                     proc.wait(timeout=1.0)
@@ -128,33 +122,97 @@ class CameraStreamWorker:
                         proc.wait(timeout=1.0)
                     except Exception:
                         pass
-                if proc.stdout:
+            else:
+                try:
+                    proc.wait(timeout=0.2)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        finally:
+            for st_name in ("stdout", "stderr"):
+                st = getattr(proc, st_name, None)
+                if st:
                     try:
-                        proc.stdout.close()
+                        st.close()
                     except Exception:
                         pass
-                if proc.stderr:
-                    try:
-                        proc.stderr.close()
-                    except Exception:
-                        pass
-            except Exception:
-                pass
 
-    def stop(self):
+    def _terminate_process(self):
         with self.lock:
-            self.running = False
-            self.status = "stopped"
-            self.frame_times.clear()
-        self._terminate_process()
-        with self.lock:
-            self.status = "stopped"
-            self.frame_times.clear()
+            proc = self.process
+            self.process = None
+        self._terminate_process_obj(proc)
 
-    def restart(self):
-        self.stop()
-        time.sleep(0.2)
-        self.start()
+    def start(self) -> bool:
+        with self._lifecycle_lock:
+            with self.lock:
+                if self.running and self.worker_thread and self.worker_thread.is_alive():
+                    return True
+                old_thread = self.worker_thread
+
+            if old_thread and old_thread.is_alive() and old_thread is not threading.current_thread():
+                old_thread.join(timeout=2.0)
+                if old_thread.is_alive():
+                    return False
+
+            with self.lock:
+                self._generation += 1
+                gen = self._generation
+                self.running = True
+                self.status = "reconnecting"
+                self.worker_thread = threading.Thread(
+                    target=self._run_ffmpeg,
+                    args=(gen,),
+                    daemon=True,
+                    name=f"okam-worker-{self.camera_id}"
+                )
+                self.worker_thread.start()
+                return True
+
+    def stop(self) -> bool:
+        with self._lifecycle_lock:
+            with self.lock:
+                self._generation += 1
+                self.running = False
+                self.status = "stopped"
+                self.frame_times.clear()
+                self.latest_frame = None
+                self.latest_frame_time = 0.0
+                proc = self.process
+                self.process = None
+                thread = self.worker_thread
+
+            self._terminate_process_obj(proc)
+
+            joined = True
+            if thread and thread.is_alive() and thread is not threading.current_thread():
+                thread.join(timeout=3.0)
+                joined = not thread.is_alive()
+
+            with self.lock:
+                if joined:
+                    self.worker_thread = None
+                self.status = "stopped"
+                self.frame_times.clear()
+                self.latest_frame = None
+                self.latest_frame_time = 0.0
+            return joined
+
+    def restart(self) -> bool:
+        with self._lifecycle_lock:
+            if not self.stop():
+                return False
+            return self.start()
+
+    def get_fresh_frame(self, max_age_seconds: float = DEFAULT_FRAME_FRESHNESS_SECONDS):
+        now = time.time()
+        with self.lock:
+            if not self.latest_frame or self.status == "stopped" or self.latest_frame_time <= 0:
+                return None
+            if max_age_seconds is not None and (now - self.latest_frame_time) > max_age_seconds:
+                return None
+            return self.latest_frame
 
     def get_metrics(self):
         now = time.time()
@@ -209,6 +267,10 @@ class CameraStreamWorker:
                 "mjpegLatencyMs": 0.0
             }
 
+            proc_ref = self.process
+            active_ffmpeg = 1 if (proc_ref is not None and proc_ref.poll() is None) else 0
+            worker_gen = self._generation
+
             health = {
                 "droppedDecoderIn": 0,
                 "droppedMjpegIn": 0,
@@ -219,7 +281,7 @@ class CameraStreamWorker:
                 "lastError": self.last_error,
                 "cpuUsagePercent": 0.0,
                 "memoryUsageMb": 0.0,
-                "activeFfmpegCount": 1 if self.process and self.process.poll() is None else 0
+                "activeFfmpegCount": active_ffmpeg
             }
 
             bottleneck = {
@@ -232,6 +294,7 @@ class CameraStreamWorker:
                 "cameraId": self.camera_id,
                 "name": self.name,
                 "status": status,
+                "workerGeneration": worker_gen,
                 "sourceFps": fps,
                 "targetFps": self.target_fps,
                 "resolution": self.resolution,
@@ -251,7 +314,15 @@ class CameraStreamWorker:
                 "bottleneck": bottleneck
             }
 
-    def _run_ffmpeg(self):
+    def _is_generation_active(self, generation: int) -> bool:
+        with self.lock:
+            return self.running and self._generation == generation
+
+    def _run_ffmpeg(self, generation: int = None):
+        if generation is None:
+            with self.lock:
+                generation = self._generation
+
         transport = (self.rtsp_transport or "tcp").lower()
         if transport not in ("tcp", "udp"):
             transport = "tcp"
@@ -281,12 +352,16 @@ class CameraStreamWorker:
         clean_url = sanitize_rtsp_url(self.rtsp_url)
         creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 
-        while self.running:
+        while self._is_generation_active(generation):
             print(f"[OKAM-{self.camera_id}] Connecting to RTSP ({transport.upper()}): {clean_url}", flush=True)
-            self.status = "reconnecting"
+            with self.lock:
+                if not self.running or self._generation != generation:
+                    break
+                self.status = "reconnecting"
 
+            proc_ref = None
             try:
-                self.process = subprocess.Popen(
+                spawned = subprocess.Popen(
                     cmd,
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE,
@@ -294,12 +369,21 @@ class CameraStreamWorker:
                     bufsize=0,
                     creationflags=creation_flags
                 )
+                with self.lock:
+                    if not self.running or self._generation != generation:
+                        proc_to_reap = spawned
+                    else:
+                        self.process = spawned
+                        proc_ref = spawned
+                        proc_to_reap = None
+                if proc_to_reap is not None:
+                    self._terminate_process_obj(proc_to_reap)
+                    break
 
-                proc_ref = self.process
                 last_io = [time.time()]
 
-                def stall_watchdog(p=proc_ref, io_ref=last_io):
-                    while self.running and p.poll() is None:
+                def stall_watchdog(p=proc_ref, io_ref=last_io, gen=generation):
+                    while self._is_generation_active(gen) and p.poll() is None:
                         if (time.time() - io_ref[0]) > 12.0:
                             print(f"[OKAM-{self.camera_id}] RTSP stream stalled >12s, restarting FFmpeg...", flush=True)
                             try:
@@ -311,17 +395,19 @@ class CameraStreamWorker:
 
                 threading.Thread(target=stall_watchdog, daemon=True, name=f"okam-wd-{self.camera_id}").start()
 
-                def read_stderr(p=proc_ref):
+                def read_stderr(p=proc_ref, gen=generation):
                     try:
                         for line in p.stderr:
-                            if not self.running:
+                            if not self._is_generation_active(gen):
                                 break
                             text = line.decode("utf-8", errors="ignore").strip()
                             if text:
                                 with self.lock:
+                                    if not self.running or self._generation != gen:
+                                        break
                                     self.decode_errors += 1
-                                    self.last_error = sanitize_rtsp_url(text)
-                                print(f"[OKAM-FFMPEG-{self.camera_id}] {sanitize_rtsp_url(text)}", file=sys.stderr, flush=True)
+                                    self.last_error = redact_text(text)
+                                print(f"[OKAM-FFMPEG-{self.camera_id}] {redact_text(text)}", file=sys.stderr, flush=True)
                     except Exception:
                         pass
 
@@ -332,7 +418,7 @@ class CameraStreamWorker:
                 buffer = bytearray()
                 delimiter = b"--frame\r\n"
 
-                while self.running and proc_ref.poll() is None:
+                while self._is_generation_active(generation) and proc_ref.poll() is None:
                     chunk = stdout.read(32768)
                     if not chunk:
                         break
@@ -342,35 +428,47 @@ class CameraStreamWorker:
                     while True:
                         idx = buffer.find(delimiter)
                         if idx == -1:
+                            keep = len(delimiter) - 1
+                            if len(buffer) > keep:
+                                del buffer[:-keep]
                             break
 
-                        next_idx = buffer.find(delimiter, idx + len(delimiter))
+                        if idx > 0:
+                            del buffer[:idx]
+                            idx = 0
+
+                        next_idx = buffer.find(delimiter, len(delimiter))
                         if next_idx == -1:
+                            if len(buffer) > MAX_FRAME_BYTES:
+                                keep = len(delimiter) - 1
+                                del buffer[:-keep]
                             break
 
-                        frame_data = bytes(buffer[idx:next_idx])
+                        frame_data = bytes(buffer[:next_idx])
                         del buffer[:next_idx]
 
-                        # Extract raw JPEG payload
+                        # Extract raw JPEG payload and verify SOI marker before publishing
                         header_end = frame_data.find(b"\r\n\r\n")
                         if header_end != -1:
                             jpeg_bytes = frame_data[header_end + 4:].rstrip(b"\r\n")
                         else:
                             jpeg_bytes = None
 
-                        dims = extract_jpeg_dimensions(jpeg_bytes) if jpeg_bytes else None
+                        if not jpeg_bytes or not jpeg_bytes.startswith(b"\xff\xd8") or len(jpeg_bytes) < 4:
+                            continue
 
+                        dims = extract_jpeg_dimensions(jpeg_bytes)
                         now = time.time()
                         with self.lock:
+                            if not self.running or self._generation != generation:
+                                break
                             self.total_frames += 1
                             self.frame_times.append(now)
                             if dims:
                                 self.resolution = f"{dims[0]}x{dims[1]}"
-                            if jpeg_bytes:
-                                self.latest_frame = jpeg_bytes
-                                self.latest_frame_time = now
-                                self.status = "connected"
-
+                            self.latest_frame = jpeg_bytes
+                            self.latest_frame_time = now
+                            self.status = "connected"
                             subs = list(self.subscribers)
 
                         for sub in subs:
@@ -379,21 +477,36 @@ class CameraStreamWorker:
                             except Exception:
                                 pass
 
+                    if len(buffer) > MAX_STREAM_BUFFER_BYTES:
+                        keep = len(delimiter) - 1
+                        del buffer[:-keep]
+
             except Exception as e:
                 print(f"[OKAM-{self.camera_id}] Worker error: {e}", file=sys.stderr, flush=True)
 
-            # Cleanup process to prevent zombies
-            self._terminate_process()
+            # Cleanup process and clear stale frame/FPS state on disconnect
+            with self.lock:
+                if self.process is proc_ref:
+                    self.process = None
+            self._terminate_process_obj(proc_ref)
 
-            if self.running:
-                with self.lock:
-                    self.reconnect_count += 1
-                    self.status = "reconnecting"
-                print(f"[OKAM-{self.camera_id}] Stream disconnected, retrying in 3 seconds...", flush=True)
-                for _ in range(15):
-                    if not self.running:
-                        break
-                    time.sleep(0.2)
+            with self.lock:
+                if self._generation != generation:
+                    break
+                self.latest_frame = None
+                self.latest_frame_time = 0.0
+                self.frame_times.clear()
+                if not self.running:
+                    self.status = "stopped"
+                    break
+                self.reconnect_count += 1
+                self.status = "reconnecting"
+
+            print(f"[OKAM-{self.camera_id}] Stream disconnected, retrying in 3 seconds...", flush=True)
+            for _ in range(15):
+                if not self._is_generation_active(generation):
+                    break
+                time.sleep(0.2)
 
 
 # Backward compatibility alias for legacy tests / single-camera scripts
@@ -417,10 +530,12 @@ class MultiCameraManager:
             if rtsp_url:
                 for existing_cid, existing_w in self.workers.items():
                     if existing_cid != camera_id and existing_w.rtsp_url == rtsp_url:
-                        self.aliases[camera_id] = existing_cid
+                        if camera_id not in self.workers:
+                            self.aliases[camera_id] = existing_cid
                         if aliases:
                             for alias in aliases:
-                                self.aliases[alias] = existing_cid
+                                if alias and alias not in self.workers:
+                                    self.aliases.setdefault(alias, existing_cid)
                         return existing_w
 
             # Stop existing worker if re-registering same camera_id to prevent duplicate decoder processes
@@ -430,6 +545,7 @@ class MultiCameraManager:
                 except Exception:
                     pass
 
+            self.aliases.pop(camera_id, None)
             worker = CameraStreamWorker(
                 camera_id=camera_id,
                 name=name,
@@ -444,37 +560,42 @@ class MultiCameraManager:
 
             if aliases:
                 for alias in aliases:
-                    self.aliases[alias] = camera_id
+                    if alias and alias not in self.workers:
+                        self.aliases[alias] = camera_id
             return worker
 
     def add_alias(self, alias: str, target_id: str):
         with self.lock:
-            self.aliases[alias] = target_id
+            if alias and alias not in self.workers:
+                self.aliases[alias] = target_id
 
     def get_worker(self, camera_id: str):
         with self.lock:
             if not camera_id:
                 camera_id = self.default_id
+            if camera_id in self.workers:
+                return self.workers[camera_id]
             resolved_id = self.aliases.get(camera_id, camera_id)
             return self.workers.get(resolved_id)
 
     def get_all_cameras_info(self):
-        info_list = []
         with self.lock:
-            for cid, w in self.workers.items():
-                m = w.get_metrics()
-                info_list.append({
-                    "id": cid,
-                    "name": w.name,
-                    "rtspUrl": sanitize_rtsp_url(w.rtsp_url),
-                    "streamPath": f"/api/cameras/{cid}/stream.mjpg",
-                    "snapshotPath": f"/api/cameras/{cid}/snapshot",
-                    "metricsPath": f"/api/cameras/{cid}/metrics",
-                    "status": w.status,
-                    "fps": m.get("sourceFps", 0.0),
-                    "resolution": w.resolution,
-                    "latency": m.get("xcodeLatencyMs", 0.0)
-                })
+            items = list(self.workers.items())
+        info_list = []
+        for cid, w in items:
+            m = w.get_metrics()
+            info_list.append({
+                "id": cid,
+                "name": w.name,
+                "rtspUrl": sanitize_rtsp_url(w.rtsp_url),
+                "streamPath": f"/api/cameras/{cid}/stream.mjpg",
+                "snapshotPath": f"/api/cameras/{cid}/snapshot",
+                "metricsPath": f"/api/cameras/{cid}/metrics",
+                "status": m.get("status", w.status),
+                "fps": m.get("sourceFps", 0.0),
+                "resolution": w.resolution,
+                "latency": m.get("xcodeLatencyMs", 0.0)
+            })
         return info_list
 
     def start_all(self):
@@ -563,11 +684,14 @@ class HttpHandler(BaseHTTPRequestHandler):
             target_cid, endpoint = match.group(1), match.group(2)
             worker = self._resolve_worker(target_cid)
             if not worker:
-                self.send_response(404)
-                self.send_header("Content-Type", "application/json")
-                self.send_cors_headers()
-                self.end_headers()
-                self.wfile.write(json.dumps({"error": f"Camera '{target_cid}' not found in adapter registry"}).encode("utf-8"))
+                try:
+                    self.send_response(404)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_cors_headers()
+                    self.end_headers()
+                    self.wfile.write(json.dumps({"error": f"Camera '{target_cid}' not found in adapter registry"}).encode("utf-8"))
+                except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, OSError):
+                    pass
                 return
 
             if endpoint == "metrics":
@@ -630,12 +754,15 @@ class HttpHandler(BaseHTTPRequestHandler):
         try:
             if "clientFps" in qs:
                 try:
-                    worker.browser_render_fps = float(qs["clientFps"][0])
+                    parsed_fps = float(qs["clientFps"][0])
+                    if math.isfinite(parsed_fps) and parsed_fps >= 0.0:
+                        with worker.lock:
+                            worker.browser_render_fps = parsed_fps
                 except Exception:
                     pass
 
             metrics = worker.get_metrics()
-            body = json.dumps(metrics).encode("utf-8")
+            body = json.dumps(metrics, allow_nan=False).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
@@ -648,7 +775,7 @@ class HttpHandler(BaseHTTPRequestHandler):
 
     def _handle_snapshot(self, worker: CameraStreamWorker):
         try:
-            frame = worker.latest_frame
+            frame = worker.get_fresh_frame()
             if not frame:
                 self.send_response(503)
                 self.send_cors_headers()
@@ -678,8 +805,8 @@ class HttpHandler(BaseHTTPRequestHandler):
         except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, OSError):
             return
 
-        # Deliver latest frame immediately if available so browser renders without delay
-        init_frame = worker.latest_frame
+        # Deliver latest fresh frame immediately if available so browser renders without delay
+        init_frame = worker.get_fresh_frame()
         if init_frame:
             try:
                 part = (
@@ -737,39 +864,50 @@ class HttpHandler(BaseHTTPRequestHandler):
             target_cid, action = match.group(1), match.group(2)
             worker = self._resolve_worker(target_cid)
             if not worker:
-                self.send_response(404)
-                self.send_header("Content-Type", "application/json")
-                self.send_cors_headers()
-                self.end_headers()
-                self.wfile.write(json.dumps({"error": f"Camera '{target_cid}' not found"}).encode("utf-8"))
+                try:
+                    self.send_response(404)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_cors_headers()
+                    self.end_headers()
+                    self.wfile.write(json.dumps({"error": f"Camera '{target_cid}' not found"}).encode("utf-8"))
+                except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, OSError):
+                    pass
                 return
 
+            ok = True
             if action == "start":
-                worker.start()
+                ok = bool(worker.start())
             elif action == "stop":
-                worker.stop()
+                ok = bool(worker.stop())
             elif action == "restart":
-                worker.restart()
+                ok = bool(worker.restart())
 
+            status_code = 200 if ok else 503
             body = json.dumps({
-                "success": True,
+                "success": ok,
                 "cameraId": worker.camera_id,
                 "action": action,
                 "status": worker.status
             }).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.send_cors_headers()
-            self.end_headers()
-            self.wfile.write(body)
+            try:
+                self.send_response(status_code)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_cors_headers()
+                self.end_headers()
+                self.wfile.write(body)
+            except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, OSError):
+                pass
             return
 
-        self.send_response(404)
-        self.send_header("Content-Type", "application/json")
-        self.send_cors_headers()
-        self.end_headers()
-        self.wfile.write(json.dumps({"error": "Endpoint not found"}).encode("utf-8"))
+        try:
+            self.send_response(404)
+            self.send_header("Content-Type", "application/json")
+            self.send_cors_headers()
+            self.end_headers()
+            self.wfile.write(json.dumps({"error": "Endpoint not found"}).encode("utf-8"))
+        except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, OSError):
+            pass
 
     def _send_404_or_503(self, message: str):
         try:
@@ -813,28 +951,41 @@ DEFAULT_OKAM_CAMERAS = [
 ]
 
 
+def resolve_adapter_config_path(config_arg: Optional[str]) -> Optional[str]:
+    """Resolve adapter --config path relative to CWD or project root."""
+    if not config_arg:
+        return None
+    if os.path.isabs(config_arg):
+        return config_arg if os.path.isfile(config_arg) else None
+    if os.path.isfile(config_arg):
+        return os.path.abspath(config_arg)
+    root_candidate = os.path.join(_ROOT_DIR, config_arg)
+    if os.path.isfile(root_candidate):
+        return os.path.abspath(root_candidate)
+    return None
+
+
 def create_manager_from_config(config_path: str = None) -> MultiCameraManager:
     """Builds a MultiCameraManager from services_config.json or default cameras."""
     manager = MultiCameraManager()
 
     cameras_to_load = []
-    seen_rtsp = set()
 
-    if config_path and os.path.isfile(config_path):
+    resolved_cfg_path = resolve_adapter_config_path(config_path) if config_path else None
+    if resolved_cfg_path and os.path.isfile(resolved_cfg_path):
         try:
-            cfg = load_json_config_with_env(config_path, base_dir=_ROOT_DIR)
+            cfg = load_json_config_with_env(resolved_cfg_path, base_dir=_ROOT_DIR)
             for cam in cfg.get("cameras", []):
                 if cam.get("type") == "okam" or str(cam.get("id", "")).startswith("okam"):
                     if "lenses" in cam and isinstance(cam["lenses"], list):
                         for idx, lens in enumerate(cam["lenses"]):
-                            lid = f"okam_{lens.get('id', idx + 1)}"
+                            raw_lid = str(lens.get("id", idx + 1)).strip()
+                            lid = raw_lid if raw_lid.startswith("okam_") else f"okam_{raw_lid}"
                             rtsp_url = lens.get("rtspUrl", "")
-                            if not rtsp_url or rtsp_url in seen_rtsp:
+                            if not rtsp_url:
                                 continue
-                            seen_rtsp.add(rtsp_url)
-                            aliases = [f"okam-lens-{lens.get('id', idx + 1)}"]
-                            if idx == 0:
-                                aliases.extend(["okam-3", "okam-1"])
+                            aliases = list(lens.get("aliases", []) or [])
+                            aliases.append(f"okam-lens-{raw_lid}")
                             cameras_to_load.append({
                                 "id": lid,
                                 "name": f"{cam.get('name', 'O-Kam')} · {lens.get('name', f'Lens {idx+1}')}",
@@ -846,14 +997,10 @@ def create_manager_from_config(config_path: str = None) -> MultiCameraManager:
                             })
                     else:
                         rtsp_url = cam.get("rtspUrl") or cam.get("rtsp")
-                        if not rtsp_url and "--rtsp" in cam.get("cmd", ""):
-                            cmd_str = cam.get("cmd", "")
-                            match = re.search(r'--rtsp\s+["\']?([^"\']+)["\']?', cmd_str)
-                            if match:
-                                rtsp_url = match.group(1)
+                        if not rtsp_url:
+                            rtsp_url = get_rtsp_argument(cam.get("cmd", ""))
 
-                        if rtsp_url and rtsp_url not in seen_rtsp:
-                            seen_rtsp.add(rtsp_url)
+                        if rtsp_url:
                             cameras_to_load.append({
                                 "id": cam.get("id"),
                                 "name": cam.get("name", cam.get("id")),
@@ -864,10 +1011,39 @@ def create_manager_from_config(config_path: str = None) -> MultiCameraManager:
                                 "aliases": cam.get("aliases", [])
                             })
         except Exception as e:
-            print(f"[OKAM-ADAPTER] Warning reading config {config_path}: {e}", file=sys.stderr)
+            print(f"[OKAM-ADAPTER] Warning reading config {resolved_cfg_path}: {e}", file=sys.stderr)
 
     if not cameras_to_load:
-        cameras_to_load = DEFAULT_OKAM_CAMERAS
+        env_map = get_effective_environ(base_dir=_ROOT_DIR)
+        cameras_to_load = [
+            {
+                "id": "okam_1",
+                "name": "O-Kam 1 · Panoramic Main (Sensor Tetap)",
+                "rtspUrl": env_map.get("CAMHUB_OKAM_RTSP_1", "rtsp://192.168.100.6:10554/tcp/av0_0"),
+                "rtspTransport": "tcp",
+                "resolution": "1920x1080",
+                "targetFps": 15.0,
+                "aliases": ["okam-3", "okam-1"],
+            },
+            {
+                "id": "okam_2",
+                "name": "O-Kam 2 · PTZ Motorik (Area Teras & Pintu)",
+                "rtspUrl": env_map.get("CAMHUB_OKAM_RTSP_2", "rtsp://192.168.100.6:10555/tcp/av0_0"),
+                "rtspTransport": "tcp",
+                "resolution": "1920x1080",
+                "targetFps": 15.0,
+                "aliases": ["okam-2"],
+            },
+            {
+                "id": "okam_3",
+                "name": "O-Kam 3 · Sub-Stream Sensor (Wide Aux)",
+                "rtspUrl": env_map.get("CAMHUB_OKAM_RTSP_3", "rtsp://192.168.100.6:10554/tcp/av0_1"),
+                "rtspTransport": "tcp",
+                "resolution": "448x256",
+                "targetFps": 15.0,
+                "aliases": ["okam-sub"],
+            },
+        ]
 
     for c in cameras_to_load:
         manager.register_camera(
@@ -880,9 +1056,11 @@ def create_manager_from_config(config_path: str = None) -> MultiCameraManager:
             aliases=c.get("aliases", [])
         )
 
-    # Ensure backward compatibility alias okam-3 exists
-    if "okam-3" not in manager.workers and "okam_1" in manager.workers:
-        manager.add_alias("okam-3", "okam_1")
+    # Ensure backward compatibility fallbacks exist only when unclaimed after explicit registrations
+    if "okam_1" in manager.workers:
+        for fallback_alias in ("okam-3", "okam-1"):
+            if fallback_alias not in manager.workers and fallback_alias not in manager.aliases:
+                manager.add_alias(fallback_alias, "okam_1")
 
     return manager
 
@@ -895,7 +1073,7 @@ def run_server(
     host: str = None,
 ):
     """Starts the multi-camera HTTP adapter service bound strictly to localhost by default."""
-    bind_host = (host or os.environ.get("CAMHUB_ADAPTER_HOST") or "127.0.0.1").strip()
+    bind_host = (host or get_effective_environ(base_dir=_ROOT_DIR).get("CAMHUB_ADAPTER_HOST") or "127.0.0.1").strip()
     if rtsp_url and not config_path:
         manager = MultiCameraManager()
         manager.register_camera(
@@ -941,6 +1119,6 @@ if __name__ == "__main__":
     args = parser.parse_args()
 
     rtsp_override = args.rtsp if args.rtsp else None
-    cfg_file = args.config if (not args.rtsp and os.path.isfile(args.config)) else None
+    cfg_file = resolve_adapter_config_path(args.config) if not args.rtsp else None
 
     run_server(rtsp_url=rtsp_override, port=args.port, config_path=cfg_file, camera_id=args.id, host=args.host)

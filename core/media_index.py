@@ -5,6 +5,7 @@ Shared single source of truth for RecordingManager, CamHubStorageManager, Motion
 
 import os
 import re
+import math
 import json
 import time
 import threading
@@ -92,19 +93,71 @@ def atomic_write_json_index(index_file: str, data: Dict[str, Any]) -> None:
                     pass
 
 
-def to_rel_posix_path(base_dir: str, path_value: str) -> str:
-    """Normalize a relative or absolute path inside base_dir into a relative POSIX path."""
+def to_rel_posix_path(base_dir: str, path_value: str, fallback_root: Optional[str] = None) -> str:
+    """
+    Normalize a relative or absolute media path safely.
+    When fallback_root (media root) is provided, containment is validated against fallback_root first;
+    valid files inside base_dir are stored as base-relative POSIX paths, while valid files under an
+    external configured media root are stored as normalized absolute paths.
+    """
     if not path_value or not isinstance(path_value, str):
         return ""
     cleaned = path_value.strip()
     if not cleaned:
         return ""
     candidate = cleaned if os.path.isabs(cleaned) else os.path.join(base_dir, cleaned)
+    if fallback_root:
+        abs_checked = sanitize_path(fallback_root, candidate)
+        if os.path.normcase(abs_checked) == os.path.normcase(os.path.realpath(os.path.abspath(fallback_root))):
+            return ""
+        try:
+            sanitize_path(base_dir, abs_checked)
+            rel = os.path.relpath(abs_checked, os.path.realpath(os.path.abspath(base_dir))).replace("\\", "/")
+            if rel in (".", ""):
+                return ""
+            return rel
+        except ValueError:
+            return abs_checked.replace("\\", "/")
+
     abs_checked = sanitize_path(base_dir, candidate)
-    rel = os.path.relpath(abs_checked, os.path.abspath(base_dir)).replace("\\", "/")
+    rel = os.path.relpath(abs_checked, os.path.realpath(os.path.abspath(base_dir))).replace("\\", "/")
     if rel in (".", ""):
         return ""
     return rel
+
+
+def resolve_media_path(base_dir: str, path_value: str, allowed_root: Optional[str] = None) -> str:
+    """Resolve stored relative/absolute path cleanly across base_dir and optional external allowed_root."""
+    if not path_value or not isinstance(path_value, str) or not path_value.strip():
+        raise ValueError("Empty media path")
+    cleaned = path_value.strip()
+    candidate = cleaned if os.path.isabs(cleaned) else os.path.join(base_dir, cleaned)
+    root = allowed_root or base_dir
+    return sanitize_path(root, candidate)
+
+
+def _parse_finite_int(val: Any) -> Optional[int]:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        f = float(val)
+        if not math.isfinite(f):
+            return None
+        return int(f)
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
+def _parse_finite_float(val: Any) -> Optional[float]:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        f = float(val)
+        if not math.isfinite(f):
+            return None
+        return f
+    except (ValueError, TypeError, OverflowError):
+        return None
 
 
 def resolve_camera_identity(
@@ -197,7 +250,7 @@ def normalize_recording_entry(
     changed = False
     raw_path = raw.get("filePath") or raw.get("path") or ""
     try:
-        rel_path = to_rel_posix_path(base_dir, raw_path) if raw_path else ""
+        rel_path = to_rel_posix_path(base_dir, raw_path, fallback_root=storage_dir) if raw_path else ""
     except ValueError:
         return None, True
 
@@ -233,47 +286,56 @@ def normalize_recording_entry(
     if raw.get("id") != entry_id:
         changed = True
 
-    # Inspect physical file only if metadata fields are missing
-    abs_file = os.path.join(base_dir, rel_path)
+    parsed_size = _parse_finite_int(raw.get("fileSizeBytes"))
+    if parsed_size is not None and parsed_size < 0:
+        parsed_size = None
+    parsed_start = _parse_finite_int(raw.get("startTime"))
+    if parsed_start is not None and parsed_start < 0:
+        parsed_start = None
+    parsed_end = _parse_finite_int(raw.get("endTime"))
+    if parsed_end is not None and parsed_end < 0:
+        parsed_end = None
+    parsed_dur = _parse_finite_float(raw.get("durationSeconds"))
+    if parsed_dur is not None and parsed_dur < 0.0:
+        parsed_dur = None
+
+    # Inspect physical file when numeric metadata fields are missing or invalid
+    abs_file = rel_path if os.path.isabs(rel_path) else os.path.join(base_dir, rel_path)
     stat_res = None
-    if any(k not in raw for k in ("fileSizeBytes", "startTime", "endTime")):
+    if None in (parsed_size, parsed_start, parsed_end):
         try:
             if os.path.isfile(abs_file):
                 stat_res = os.stat(abs_file)
         except OSError:
             stat_res = None
 
-    size_bytes = raw.get("fileSizeBytes")
-    if size_bytes is None:
+    if parsed_size is None:
         size_bytes = int(stat_res.st_size) if stat_res else 0
         changed = True
     else:
-        size_bytes = int(size_bytes)
+        size_bytes = parsed_size
 
-    start_time = raw.get("startTime")
-    if start_time is None:
+    if parsed_start is None:
         start_time = int((stat_res.st_ctime if stat_res else time.time()) * 1000)
         changed = True
     else:
-        start_time = int(start_time)
+        start_time = parsed_start
 
-    end_time = raw.get("endTime")
-    if end_time is None:
+    if parsed_end is None:
         if stat_res:
             end_time = max(start_time, int(stat_res.st_mtime * 1000))
         else:
-            dur_guess = float(raw.get("durationSeconds", 0.0) or 0.0)
+            dur_guess = parsed_dur if parsed_dur is not None else 0.0
             end_time = start_time + int(dur_guess * 1000)
         changed = True
     else:
-        end_time = int(end_time)
+        end_time = parsed_end
 
-    duration_sec = raw.get("durationSeconds")
-    if duration_sec is None:
+    if parsed_dur is None:
         duration_sec = round(max(0.0, (end_time - start_time) / 1000.0), 1)
         changed = True
     else:
-        duration_sec = float(duration_sec)
+        duration_sec = parsed_dur
 
     date_val = raw.get("date") or path_date
     if not date_val:
@@ -343,7 +405,7 @@ def safe_remove_media_file(
         else os.path.join(base_dir, rel_or_full_path)
     )
     try:
-        abs_root = sanitize_path(base_dir, allowed_root)
+        abs_root = os.path.realpath(os.path.abspath(allowed_root))
         abs_target = sanitize_path(abs_root, candidate)
     except ValueError as ve:
         return False, False, str(ve)

@@ -8,6 +8,7 @@ import os
 import sys
 import json
 import time
+import uuid
 import socket
 import platform
 import subprocess
@@ -19,6 +20,7 @@ import logging
 import threading
 from datetime import datetime
 from typing import Dict, Any, List, Optional, Tuple
+from core.env_config import get_effective_environ
 
 logger = logging.getLogger("CamHub.Diagnostics")
 
@@ -34,53 +36,15 @@ SAFE_ENV_VARS = [
     "NUMBER_OF_PROCESSORS", "PYTHONPATH", "TEMP", "TMP", "LANG"
 ]
 
-# Sensitive keys to redact from configuration dictionaries
-SENSITIVE_KEY_PATTERNS = [
-    r"pass", r"pwd", r"secret", r"token", r"cred", r"auth", r"key"
-]
+from core.credential_redaction import redact_text, sanitize_value as _redact_value
 
 def sanitize_value(val: Any) -> Any:
     """Recursively sanitize sensitive credentials from any data structure."""
-    if isinstance(val, dict):
-        sanitized = {}
-        for k, v in val.items():
-            k_lower = str(k).lower()
-            if any(re.search(pat, k_lower) for pat in SENSITIVE_KEY_PATTERNS):
-                if isinstance(v, (dict, list)):
-                    sanitized[k] = sanitize_value(v)
-                else:
-                    sanitized[k] = "[REDACTED]"
-            else:
-                sanitized[k] = sanitize_value(v)
-        return sanitized
-    elif isinstance(val, list):
-        return [sanitize_value(item) for item in val]
-    elif isinstance(val, str):
-        return sanitize_string(val)
-    return val
+    return _redact_value(val, cli_mask="[REDACTED]")
 
 def sanitize_string(text: str) -> str:
-    """Mask URLs with credentials, CLI password flags, and bot tokens."""
-    if not text:
-        return ""
-    # Mask URL credentials: http://user:pass@host -> http://user:***@host
-    text = re.sub(r'://([^:]+):([^@]+)@', r'://\1:***@', text)
-    # Mask CLI arguments: --password Secret123 -> --password [REDACTED]
-    text = re.sub(r'(--password\s+)[^\s]+', r'\1[REDACTED]', text, flags=re.IGNORECASE)
-    # Mask username parameters if desired or keep username, but always mask password
-    text = re.sub(r'(-p\s+)[^\s]+', r'\1[REDACTED]', text)
-    # Mask Telegram bot tokens: 123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11 -> [BOT_TOKEN_REDACTED]
-    text = re.sub(r'\b\d{8,11}:[A-Za-z0-9_-]{20,50}\b', '[BOT_TOKEN_REDACTED]', text)
-    # Mask URL query-string secrets (?botToken=..., &password=..., etc.)
-    text = re.sub(
-        r'([?&](?:password|passwd|pwd|secret|token|botToken|apiKey|api_key|bootstrapToken)=)[^&\s#"\']+',
-        r'\1[REDACTED]',
-        text,
-        flags=re.IGNORECASE,
-    )
-    # Mask potential Bearer tokens
-    text = re.sub(r'(Bearer\s+)[A-Za-z0-9_\-\.]{20,}', r'\1[REDACTED]', text, flags=re.IGNORECASE)
-    return text
+    """Mask URLs with credentials, CLI password flags, query secrets, Bearer tokens, and bot tokens."""
+    return redact_text(text, cli_mask="[REDACTED]", query_mask="[REDACTED]")
 
 def test_tcp_port(host: str, port: int, timeout: float = 0.5) -> Tuple[bool, float, Optional[str]]:
     """Test TCP port availability with latency measurement."""
@@ -241,12 +205,13 @@ class CamHubDiagnosticsService:
                 "percent": round(vm.percent, 1)
             }
         except Exception:
-            res["cpu"] = {"percent": 0.0, "count": os.cpu_count() or 1}
-            res["memory"] = {"totalGb": 16.0, "usedGb": 8.0, "freeGb": 8.0, "percent": 50.0}
+            res["cpu"] = {"percent": None, "count": os.cpu_count() or 1, "available": False}
+            res["memory"] = {"totalGb": None, "usedGb": None, "freeGb": None, "percent": None, "available": False}
 
         # Safe environment variables
+        env_map = get_effective_environ(base_dir=self.base_dir)
         for var in SAFE_ENV_VARS:
-            val = os.environ.get(var)
+            val = env_map.get(var)
             if val is not None:
                 res["safeEnvironment"][var] = sanitize_string(val)
 
@@ -272,9 +237,12 @@ class CamHubDiagnosticsService:
             "error": err_3000
         }
 
-        # Test each camera ports concurrently or with 0.3s timeout
+        # Pass 1: assign canonical camera IDs first so aliases never overwrite real cameras
+        alias_bindings = []
         for cam in cameras:
             cid = cam.get("id")
+            if not cid:
+                continue
             cname = cam.get("name", cid)
             http_port = cam.get("port")
             rtsp_port = cam.get("rtspPort")
@@ -306,6 +274,12 @@ class CamHubDiagnosticsService:
 
             ports_report["cameras"][cid] = cam_entry
             for alias in cam.get("aliases", []):
+                if alias:
+                    alias_bindings.append((alias, cam_entry))
+
+        # Pass 2: bind aliases only when unclaimed by a canonical ID
+        for alias, cam_entry in alias_bindings:
+            if alias not in ports_report["cameras"]:
                 ports_report["cameras"][alias] = cam_entry
 
         return ports_report
@@ -435,10 +409,10 @@ class CamHubDiagnosticsService:
             except Exception as e:
                 logger.error("Error inspecting storage status: %s", e)
 
-        # Check notifications
+        # Check notifications (only unacknowledged warning/critical alerts count as active errors)
         if self.notification_center:
             try:
-                notifs = self.notification_center.list_notifications(limit=50)
+                notifs = self.notification_center.list_notifications(unacknowledged_only=True, limit=50)
                 for n in notifs:
                     if n.get("severity") in ("critical", "warning"):
                         errors_summary["recentAlerts"].append({
@@ -464,14 +438,20 @@ class CamHubDiagnosticsService:
 
         return errors_summary
 
+    @staticmethod
+    def compute_overall_status(errors: Dict[str, Any]) -> str:
+        """Compute unified system status across summary, Markdown report, and bundle manifest."""
+        if not errors or int(errors.get("totalErrorCount", 0) or 0) <= 0:
+            return "HEALTHY"
+        offline_cams = errors.get("offlineCameras") or []
+        return "CRITICAL" if len(offline_cams) >= 2 else "DEGRADED"
+
     def generate_markdown_summary(self, software: dict, resources: dict,
                                   ports: dict, telemetry: dict,
                                   errors: dict) -> str:
         """Create a human-readable Markdown summary report for troubleshooting."""
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        overall_health = "HEALTHY"
-        if errors["totalErrorCount"] > 0:
-            overall_health = "DEGRADED" if len(errors["offlineCameras"]) < 2 else "CRITICAL"
+        overall_health = self.compute_overall_status(errors)
 
         lines = [
             f"# CamHUB Diagnostics & Troubleshooting Report",
@@ -583,20 +563,24 @@ class CamHubDiagnosticsService:
         lines.append("")
         return "\n".join(lines)
 
-    def create_diagnostic_bundle(self, max_size_bytes: int = 10 * 1024 * 1024) -> Dict[str, Any]:
+    def create_diagnostic_bundle(
+        self,
+        max_size_bytes: int = 10 * 1024 * 1024,
+        dashboard_port: Optional[int] = None,
+    ) -> Dict[str, Any]:
         """
         Assemble all telemetry, software versions, sanitized config, and errors into
         a timestamped ZIP archive with manifest.json.
         """
         start_time = time.perf_counter()
         timestamp_str = datetime.now().strftime("%Y%m%d_%H%M%S")
-        bundle_filename = f"camhub_diagnostics_{timestamp_str}.zip"
+        bundle_filename = f"camhub_diagnostics_{timestamp_str}_{uuid.uuid4().hex[:6]}.zip"
         bundle_path = os.path.join(self.diagnostics_dir, bundle_filename)
 
         # 1. Gather all diagnostic facets safely
         software = self.get_software_versions()
         resources = self.get_system_resources()
-        ports = self.check_ports()
+        ports = self.check_ports(dashboard_port=dashboard_port)
         telemetry = self.get_services_telemetry()
         errors = self.get_recent_errors()
 
@@ -637,29 +621,28 @@ class CamHubDiagnosticsService:
             "os": platform.platform(),
             "totalFiles": len(files_to_pack) + 1,  # + manifest.json
             "totalUncompressedBytes": total_uncompressed_bytes,
-            "overallStatus": "DEGRADED" if errors["totalErrorCount"] > 0 else "HEALTHY",
+            "overallStatus": self.compute_overall_status(errors),
             "issueCount": errors["totalErrorCount"],
             "files": file_hashes
         }
         manifest_bytes = json.dumps(manifest, indent=2).encode("utf-8")
         files_to_pack["manifest.json"] = manifest_bytes
 
-        # 4. Write to ZIP file atomically
-        temp_zip_path = bundle_path + ".tmp"
+        # 4. Write to ZIP file atomically using unique PID/TID/UUID temp name
+        temp_zip_path = f"{bundle_path}.tmp.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:4]}"
         try:
             with zipfile.ZipFile(temp_zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
                 for fname, content in files_to_pack.items():
                     zf.writestr(fname, content)
 
-            # Move temp to final
+            bundle_size = os.path.getsize(temp_zip_path)
+            if bundle_size > max_size_bytes:
+                raise ValueError(f"Diagnostic bundle exceeded maximum size: {bundle_size} > {max_size_bytes}")
+
+            # Move temp to final only after size validation succeeds
             if os.path.exists(bundle_path):
                 os.remove(bundle_path)
             os.replace(temp_zip_path, bundle_path)
-
-            bundle_size = os.path.getsize(bundle_path)
-            if bundle_size > max_size_bytes:
-                os.remove(bundle_path)
-                raise ValueError(f"Diagnostic bundle exceeded maximum size: {bundle_size} > {max_size_bytes}")
 
             duration_ms = round((time.perf_counter() - start_time) * 1000, 2)
             sha256_bundle = hashlib.sha256()

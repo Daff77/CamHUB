@@ -19,6 +19,7 @@ from core.media_index import (
     read_json_index,
     atomic_write_json_index,
     to_rel_posix_path,
+    resolve_media_path,
     resolve_camera_identity,
     normalize_recording_entry,
     safe_remove_media_file,
@@ -136,6 +137,7 @@ class PlaybackLockManager:
         """Complete an active transfer, preserving a short grace lease for HTML5 video Range seeks."""
         ckey = self._canonical_key(file_key)
         with self._lock:
+            remaining = 0
             if ckey and ckey in self._active_streams:
                 remaining = self._active_streams[ckey] - 1
                 if remaining <= 0:
@@ -148,6 +150,13 @@ class PlaybackLockManager:
                 self._locks[file_key] = max(exp, self._locks.get(file_key, 0.0))
                 if ckey:
                     self._norm_locks[ckey] = max(exp, self._norm_locks.get(ckey, 0.0))
+            elif remaining <= 0:
+                self._locks.pop(file_key, None)
+                if ckey:
+                    self._norm_locks.pop(ckey, None)
+                    stale_aliases = [k for k in self._locks if self._canonical_key(k) == ckey]
+                    for k in stale_aliases:
+                        self._locks.pop(k, None)
 
     def release(self, file_key: str) -> None:
         ckey = self._canonical_key(file_key)
@@ -217,8 +226,13 @@ class CamHubStorageManager:
     ):
         self.config_provider = config_provider
         self.base_dir = os.path.abspath(base_dir or BASE_DIR)
-        self.recordings_dir = os.path.join(self.base_dir, "recordings")
-        self.events_dir = os.path.join(self.base_dir, "events")
+        full_cfg = self.config_provider() or {}
+        rec_cfg = full_cfg.get("recording") if isinstance(full_cfg.get("recording"), dict) else {}
+        evt_cfg = full_cfg.get("motionDetection") if isinstance(full_cfg.get("motionDetection"), dict) else {}
+        rec_storage = rec_cfg.get("storagePath") or "recordings"
+        evt_storage = evt_cfg.get("storagePath") or "events"
+        self.recordings_dir = os.path.abspath(os.path.join(self.base_dir, str(rec_storage)))
+        self.events_dir = os.path.abspath(os.path.join(self.base_dir, str(evt_storage)))
         self.playback_locks = PlaybackLockManager(base_dir=self.base_dir)
         self.recording_manager = recording_manager
         self.motion_service = motion_service
@@ -226,6 +240,7 @@ class CamHubStorageManager:
         self.lock = threading.RLock()
         self.running = False
         self.worker_thread = None
+        self._stop_event = threading.Event()
 
         # Growth trend tracking (rolling window of time -> total CamHub bytes)
         self.history = []  # list of (timestamp, camhub_bytes, free_bytes)
@@ -234,6 +249,9 @@ class CamHubStorageManager:
         # Current alert status
         self.alert_level = "NORMAL"
         self.alert_message = "Storage operating within healthy parameters."
+
+        if recording_manager is not None or motion_service is not None:
+            self.attach_managers(recording_manager=recording_manager, motion_service=motion_service)
 
     def attach_managers(self, recording_manager=None, motion_service=None) -> None:
         if recording_manager is not None:
@@ -257,25 +275,25 @@ class CamHubStorageManager:
     def get_config(self) -> Dict[str, Any]:
         """Merge user config with defaults, unifying storageManagement and recording retention settings."""
         full_cfg = self.config_provider() or {}
-        rec_cfg = full_cfg.get("recording", {})
-        evt_cfg = full_cfg.get("motionDetection", {})
-        user_cfg = full_cfg.get("storageManagement", {})
+        rec_cfg = full_cfg.get("recording") if isinstance(full_cfg.get("recording"), dict) else {}
+        evt_cfg = full_cfg.get("motionDetection") if isinstance(full_cfg.get("motionDetection"), dict) else {}
+        user_cfg = full_cfg.get("storageManagement") if isinstance(full_cfg.get("storageManagement"), dict) else {}
 
         merged_rec_ret = dict(DEFAULT_STORAGE_CONFIG["retention"]["recordings"])
-        if "retentionDays" in rec_cfg:
+        if rec_cfg.get("retentionDays") is not None:
             merged_rec_ret["maxAgeDays"] = rec_cfg["retentionDays"]
-        if "maxStorageGb" in rec_cfg:
+        if rec_cfg.get("maxStorageGb") is not None:
             merged_rec_ret["maxStorageGb"] = rec_cfg["maxStorageGb"]
 
         merged_evt_ret = dict(DEFAULT_STORAGE_CONFIG["retention"]["events"])
-        if "retentionDays" in evt_cfg:
+        if evt_cfg.get("retentionDays") is not None:
             merged_evt_ret["maxAgeDays"] = evt_cfg["retentionDays"]
-        if "maxStorageMb" in evt_cfg:
+        if evt_cfg.get("maxStorageMb") is not None:
             merged_evt_ret["maxStorageMb"] = evt_cfg["maxStorageMb"]
 
         merged_temp_ret = dict(DEFAULT_STORAGE_CONFIG["retention"]["tempFiles"])
 
-        user_ret = user_cfg.get("retention", {})
+        user_ret = user_cfg.get("retention") if isinstance(user_cfg.get("retention"), dict) else {}
         if isinstance(user_ret.get("recordings"), dict):
             merged_rec_ret.update(user_ret["recordings"])
         if isinstance(user_ret.get("events"), dict):
@@ -285,7 +303,7 @@ class CamHubStorageManager:
 
         cfg = dict(DEFAULT_STORAGE_CONFIG)
         for k, v in user_cfg.items():
-            if k != "retention":
+            if k != "retention" and v is not None:
                 cfg[k] = v
         cfg["retention"] = {
             "recordings": merged_rec_ret,
@@ -300,6 +318,7 @@ class CamHubStorageManager:
             if self.running:
                 return
             self.running = True
+            self._stop_event.clear()
             self.worker_thread = threading.Thread(
                 target=self._maintenance_loop,
                 name="CamHub-StorageWorker",
@@ -312,6 +331,11 @@ class CamHubStorageManager:
         """Stop background worker cleanly."""
         with self.lock:
             self.running = False
+            self._stop_event.set()
+            wt = self.worker_thread
+            self.worker_thread = None
+        if wt and wt is not threading.current_thread() and wt.is_alive():
+            wt.join(timeout=2.5)
 
     def scan_location(self, target_dir: str, extension: str) -> Dict[str, Any]:
         """
@@ -325,6 +349,8 @@ class CamHubStorageManager:
                 "totalMb": 0.0,
                 "totalGb": 0.0,
                 "cameras": {},
+                "oldestTime": None,
+                "newestTime": None,
                 "oldestTimestamp": None,
                 "newestTimestamp": None,
             }
@@ -338,6 +364,8 @@ class CamHubStorageManager:
 
         pattern = os.path.join(target_dir, "**", f"*{extension}")
         for filepath in glob.iglob(pattern, recursive=True):
+            if not os.path.isfile(filepath):
+                continue
             try:
                 st = os.stat(filepath)
                 sz = st.st_size
@@ -366,14 +394,18 @@ class CamHubStorageManager:
             except OSError:
                 continue
 
+        oldest_iso = datetime.fromtimestamp(oldest_time).isoformat() if oldest_time else None
+        newest_iso = datetime.fromtimestamp(newest_time).isoformat() if newest_time else None
         return {
             "fileCount": file_count,
             "totalBytes": total_bytes,
             "totalMb": round(total_bytes / (1024 * 1024), 2),
             "totalGb": round(total_bytes / (1024**3), 3),
             "cameras": cam_breakdown,
-            "oldestTime": datetime.fromtimestamp(oldest_time).isoformat() if oldest_time else None,
-            "newestTime": datetime.fromtimestamp(newest_time).isoformat() if newest_time else None,
+            "oldestTime": oldest_iso,
+            "newestTime": newest_iso,
+            "oldestTimestamp": oldest_iso,
+            "newestTimestamp": newest_iso,
         }
 
     def scan_temp_and_corrupt(self) -> Dict[str, Any]:
@@ -396,10 +428,12 @@ class CamHubStorageManager:
                     sz = st.st_size
                     mtime = st.st_mtime
                     age_hours = (time.time() - mtime) / 3600.0
+                    rel_or_abs = to_rel_posix_path(self.base_dir, entry, fallback_root=root)
 
                     if ".tmp" in filename or filename.endswith(".part"):
                         temp_files.append({
-                            "path": os.path.relpath(entry, self.base_dir).replace("\\", "/"),
+                            "path": rel_or_abs,
+                            "root": root,
                             "sizeBytes": sz,
                             "ageHours": round(age_hours, 1),
                         })
@@ -407,11 +441,12 @@ class CamHubStorageManager:
                     elif sz == 0 and age_hours > 0.16:
                         if filename.endswith(".mp4") or filename.endswith(".jpg"):
                             corrupted_files.append({
-                                "path": os.path.relpath(entry, self.base_dir).replace("\\", "/"),
+                                "path": rel_or_abs,
+                                "root": root,
                                 "reason": "0-byte empty file",
                                 "ageHours": round(age_hours, 1),
                             })
-                except OSError:
+                except (OSError, ValueError):
                     continue
 
         return {
@@ -711,7 +746,10 @@ class CamHubStorageManager:
                 rel_path = item.get("filePath", "")
                 if not rel_path:
                     continue
-                full = os.path.join(self.base_dir, rel_path)
+                try:
+                    full = resolve_media_path(self.base_dir, rel_path, self.recordings_dir)
+                except ValueError:
+                    continue
                 sz = int(item.get("fileSizeBytes", 0) or 0)
                 start_sec = float(item.get("startTime", 0) or 0) / 1000.0
 
@@ -725,6 +763,7 @@ class CamHubStorageManager:
                         "path": rel_path,
                         "filePath": rel_path,
                         "fullPath": full,
+                        "root": self.recordings_dir,
                         "sizeBytes": sz,
                         "reason": f"Exceeded max age of {rec_ret.get('maxAgeDays')} days",
                     })
@@ -741,7 +780,10 @@ class CamHubStorageManager:
                     rel_path = item.get("filePath", "")
                     if not rel_path:
                         continue
-                    full = os.path.join(self.base_dir, rel_path)
+                    try:
+                        full = resolve_media_path(self.base_dir, rel_path, self.recordings_dir)
+                    except ValueError:
+                        continue
                     if _rec_is_protected(full, rel_path, item):
                         protected_skipped_count += 1
                         continue
@@ -753,6 +795,7 @@ class CamHubStorageManager:
                         "path": rel_path,
                         "filePath": rel_path,
                         "fullPath": full,
+                        "root": self.recordings_dir,
                         "sizeBytes": sz,
                         "reason": f"Exceeded quota of {rec_ret.get('maxStorageGb')} GB",
                     })
@@ -783,16 +826,23 @@ class CamHubStorageManager:
                 rel_path = item.get("snapshotPath", "")
                 if not rel_path:
                     continue
-                full = os.path.join(self.base_dir, rel_path) if not os.path.isabs(rel_path) else rel_path
+                try:
+                    full = resolve_media_path(self.base_dir, rel_path, self.events_dir)
+                except ValueError:
+                    continue
                 sz = int(item.get("fileSizeBytes", 0) or 0)
                 ts_sec = float(item.get("timestamp", 0) or 0) / 1000.0
 
                 if (now - ts_sec) > max_evt_age_sec:
+                    if self.playback_locks.is_path_locked(full, rel_path, item.get("id") or ""):
+                        protected_skipped_count += 1
+                        continue
                     files_to_delete.append({
                         "type": "event",
                         "id": item.get("id"),
                         "path": rel_path,
                         "fullPath": full,
+                        "root": self.events_dir,
                         "sizeBytes": sz,
                         "reason": f"Exceeded max age of {evt_ret.get('maxAgeDays')} days",
                     })
@@ -809,13 +859,20 @@ class CamHubStorageManager:
                     rel_path = item.get("snapshotPath", "")
                     if not rel_path:
                         continue
-                    full = os.path.join(self.base_dir, rel_path) if not os.path.isabs(rel_path) else rel_path
+                    try:
+                        full = resolve_media_path(self.base_dir, rel_path, self.events_dir)
+                    except ValueError:
+                        continue
+                    if self.playback_locks.is_path_locked(full, rel_path, item.get("id") or ""):
+                        protected_skipped_count += 1
+                        continue
                     sz = int(item.get("fileSizeBytes", 0) or 0)
                     files_to_delete.append({
                         "type": "event",
                         "id": item.get("id"),
                         "path": rel_path,
                         "fullPath": full,
+                        "root": self.events_dir,
                         "sizeBytes": sz,
                         "reason": f"Exceeded quota of {evt_ret.get('maxStorageMb')} MB",
                     })
@@ -834,7 +891,8 @@ class CamHubStorageManager:
 
             for t_file in temp_scan.get("tempFiles", []):
                 if t_file["ageHours"] >= max_temp_age and t_file["path"] not in already_queued_paths:
-                    full = os.path.join(self.base_dir, t_file["path"])
+                    t_root = t_file.get("root") or self.recordings_dir
+                    full = t_file["path"] if os.path.isabs(t_file["path"]) else os.path.join(self.base_dir, t_file["path"])
                     if _rec_is_protected(full, t_file["path"], None):
                         protected_skipped_count += 1
                         continue
@@ -843,6 +901,7 @@ class CamHubStorageManager:
                         "id": None,
                         "path": t_file["path"],
                         "fullPath": full,
+                        "root": t_root,
                         "sizeBytes": t_file["sizeBytes"],
                         "reason": f"Temporary file older than {max_temp_age} hours",
                     })
@@ -851,7 +910,8 @@ class CamHubStorageManager:
 
             for c_file in temp_scan.get("corruptedFiles", []):
                 if c_file["path"] not in already_queued_paths:
-                    full = os.path.join(self.base_dir, c_file["path"])
+                    c_root = c_file.get("root") or self.recordings_dir
+                    full = c_file["path"] if os.path.isabs(c_file["path"]) else os.path.join(self.base_dir, c_file["path"])
                     if _rec_is_protected(full, c_file["path"], None):
                         protected_skipped_count += 1
                         continue
@@ -860,6 +920,7 @@ class CamHubStorageManager:
                         "id": None,
                         "path": c_file["path"],
                         "fullPath": full,
+                        "root": c_root,
                         "sizeBytes": 0,
                         "reason": "Corrupted/Empty 0-byte file",
                     })
@@ -875,21 +936,27 @@ class CamHubStorageManager:
             failed_deletions: List[Dict[str, Any]] = []
 
             if not dry_run:
+                # Re-collect fresh active targets right before execution
+                active_files_norm, active_dirs_norm, active_cids = self._collect_active_recording_targets(
+                    active_recording_files
+                )
                 for target in files_to_delete:
                     rel_p = target["path"]
                     full = target["fullPath"]
 
-                    # Re-verify lock right before deletion to prevent race with newly opened playback/recording
+                    # Re-verify lock right before deletion to prevent race with newly opened playback/recording/snapshot
                     if target["type"] in ("recording", "temp", "corrupted"):
                         rec_item = rec_index.get(target["id"]) if target["id"] else None
                         if _rec_is_protected(full, rel_p, rec_item):
                             protected_skipped_count += 1
                             continue
+                    elif target["type"] == "event":
+                        if self.playback_locks.is_path_locked(full, rel_p, target.get("id") or ""):
+                            protected_skipped_count += 1
+                            continue
 
-                    allowed_root = (
-                        self.events_dir
-                        if rel_p.replace("\\", "/").startswith("events/")
-                        else self.recordings_dir
+                    allowed_root = target.get("root") or (
+                        self.events_dir if target["type"] == "event" else self.recordings_dir
                     )
                     can_unindex, physically_deleted, err = safe_remove_media_file(
                         self.base_dir, allowed_root, rel_p
@@ -973,6 +1040,19 @@ class CamHubStorageManager:
             "eventsMigrated": 0,
         }
         known_cids = self._configured_camera_ids()
+        active_files_norm, active_dirs_norm, _ = self._collect_active_recording_targets()
+
+        def _is_active_mp4(abs_mp4_path: str) -> bool:
+            norm_p = os.path.normcase(os.path.realpath(os.path.abspath(abs_mp4_path)))
+            if norm_p in active_files_norm:
+                return True
+            for d in active_dirs_norm:
+                try:
+                    if os.path.normcase(os.path.commonpath([d, norm_p])) == d:
+                        return True
+                except ValueError:
+                    continue
+            return False
 
         # 1. Reconcile Recordings
         rec_index_file = os.path.join(self.recordings_dir, "recordings_index.json")
@@ -997,7 +1077,11 @@ class CamHubStorageManager:
                     results["recordingsGhostPurged"] += 1
                     continue
 
-                full = os.path.join(self.base_dir, entry["filePath"])
+                try:
+                    full = resolve_media_path(self.base_dir, entry["filePath"], self.recordings_dir)
+                except ValueError:
+                    results["recordingsGhostPurged"] += 1
+                    continue
                 if not os.path.isfile(full):
                     results["recordingsGhostPurged"] += 1
                     continue
@@ -1005,13 +1089,15 @@ class CamHubStorageManager:
                 if changed or entry["id"] != rid:
                     results["recordingsMigrated"] += 1
 
-                # Keep size accurate if file grew
+                # Keep size & active status accurate
                 try:
                     st = os.stat(full)
                     if entry.get("fileSizeBytes") != st.st_size:
                         entry["fileSizeBytes"] = st.st_size
                 except OSError:
                     pass
+                if _is_active_mp4(full):
+                    entry["status"] = "recording"
 
                 rec_index[entry["id"]] = entry
 
@@ -1022,7 +1108,7 @@ class CamHubStorageManager:
                     if not os.path.isfile(mp4):
                         continue
                     try:
-                        rel = to_rel_posix_path(self.base_dir, mp4)
+                        rel = to_rel_posix_path(self.base_dir, mp4, fallback_root=self.recordings_dir)
                     except ValueError:
                         continue
                     if not rel or rel in indexed_paths:
@@ -1051,6 +1137,7 @@ class CamHubStorageManager:
                         ctime_ms = int(st.st_ctime * 1000)
                         mtime_ms = max(ctime_ms, int(st.st_mtime * 1000))
                         mode = "motion" if "motion" in filename.lower() else "continuous"
+                        status_val = "recording" if _is_active_mp4(mp4) else ("completed" if st.st_size > 1024 else "corrupt")
 
                         rec_index[seg_id] = {
                             "id": seg_id,
@@ -1062,7 +1149,7 @@ class CamHubStorageManager:
                             "startTime": ctime_ms,
                             "endTime": mtime_ms,
                             "durationSeconds": round(max(0.0, (mtime_ms - ctime_ms) / 1000.0), 1),
-                            "status": "completed" if st.st_size > 1024 else ("corrupt" if st.st_size == 0 else "completed"),
+                            "status": status_val,
                             "mode": mode,
                             "format": "mp4",
                         }
@@ -1091,13 +1178,17 @@ class CamHubStorageManager:
                     continue
                 raw_snap = item.get("snapshotPath", "")
                 try:
-                    rel = to_rel_posix_path(self.base_dir, raw_snap) if raw_snap else ""
+                    rel = to_rel_posix_path(self.base_dir, raw_snap, fallback_root=self.events_dir) if raw_snap else ""
                 except ValueError:
                     rel = ""
                 if not rel:
                     results["eventsGhostPurged"] += 1
                     continue
-                full = os.path.join(self.base_dir, rel)
+                try:
+                    full = resolve_media_path(self.base_dir, rel, self.events_dir)
+                except ValueError:
+                    results["eventsGhostPurged"] += 1
+                    continue
                 if not os.path.isfile(full):
                     results["eventsGhostPurged"] += 1
                     continue
@@ -1134,7 +1225,7 @@ class CamHubStorageManager:
                     if not os.path.isfile(jpg):
                         continue
                     try:
-                        rel = to_rel_posix_path(self.base_dir, jpg)
+                        rel = to_rel_posix_path(self.base_dir, jpg, fallback_root=self.events_dir)
                     except ValueError:
                         continue
                     if not rel or rel in indexed_snaps:
@@ -1181,7 +1272,7 @@ class CamHubStorageManager:
 
     def _maintenance_loop(self):
         """Continuous background loop for storage safeguard and retention checks."""
-        while self.running:
+        while self.running and not self._stop_event.is_set():
             try:
                 cfg = self.get_config()
                 interval = cfg.get("checkIntervalSeconds", 60.0)
@@ -1196,6 +1287,6 @@ class CamHubStorageManager:
                     )
                     self.evaluate_retention(dry_run=False)
 
-                time.sleep(interval)
+                self._stop_event.wait(interval)
             except Exception:
-                time.sleep(10.0)
+                self._stop_event.wait(10.0)

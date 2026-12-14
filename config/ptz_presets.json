@@ -46,7 +46,7 @@
       "zoom": 1.5
     }
   ],
-  "okam-3": [
+  "okam_1": [
     {
       "id": 1,
       "name": "Preset 1",
@@ -86,6 +86,53 @@
     {
       "id": 5,
       "name": "Preset 5 · Sudut Jalan",
+      "configured": false,
+      "token": "Preset_5",
+      "pan": 0.9,
+      "tilt": 0.1,
+      "zoom": 1.6
+    }
+  ],
+  "okam_2": [
+    {
+      "id": 1,
+      "name": "Preset 1 · Area Teras",
+      "configured": true,
+      "token": "Preset_1",
+      "pan": 0.0,
+      "tilt": 0.0,
+      "zoom": 1.0
+    },
+    {
+      "id": 2,
+      "name": "Preset 2 · Pintu Utama",
+      "configured": true,
+      "token": "Preset_2",
+      "pan": -0.5,
+      "tilt": 0.0,
+      "zoom": 1.2
+    },
+    {
+      "id": 3,
+      "name": "Preset 3 · Halaman",
+      "configured": false,
+      "token": "Preset_3",
+      "pan": 0.5,
+      "tilt": -0.1,
+      "zoom": 1.0
+    },
+    {
+      "id": 4,
+      "name": "Preset 4 · Gerbang",
+      "configured": false,
+      "token": "Preset_4",
+      "pan": -0.8,
+      "tilt": 0.2,
+      "zoom": 1.4
+    },
+    {
+      "id": 5,
+      "name": "Preset 5 · Parkir",
       "configured": false,
       "token": "Preset_5",
       "pan": 0.9,

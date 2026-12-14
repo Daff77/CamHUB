@@ -174,5 +174,138 @@ class TestLocalRecording(unittest.TestCase):
         self.assertGreater(stats["totalGb"], 0)
 
 
+class TestPhase6RecordingFixes(unittest.TestCase):
+    def setUp(self):
+        self.test_dir = tempfile.mkdtemp(prefix="camhub_rec_p6_")
+        self.cfg = {
+            "recording": {
+                "enabled": True,
+                "storagePath": "recordings",
+                "segmentDurationSeconds": 10,
+                "minDiskFreeGb": 0.0,
+                "preferredSource": "rtsp",
+            },
+            "cameras": [
+                {
+                    "id": "okam_1",
+                    "name": "O-Kam 1",
+                    "type": "okam",
+                    "port": 8082,
+                    "aliases": ["okam-3"],
+                    "cmd": 'python -u core/okam_adapter.py --rtsp "rtsp://admin:TestSecretPass@192.168.100.6:10554/tcp/av0_0"',
+                }
+            ],
+        }
+        self.mgr = RecordingManager(lambda: self.cfg, base_dir=self.test_dir)
+
+    def tearDown(self):
+        self.mgr.stop()
+        shutil.rmtree(self.test_dir, ignore_errors=True)
+
+    def test_quoted_rtsp_extraction_and_stderr_redaction(self):
+        import io
+        from unittest.mock import MagicMock, patch
+
+        self.assertEqual(
+            self.mgr.get_stream_url_for_camera("okam-3"),
+            "rtsp://admin:TestSecretPass@192.168.100.6:10554/tcp/av0_0",
+        )
+
+        mock_proc = MagicMock()
+        mock_proc.pid = 4001
+        mock_proc.poll.return_value = 1
+        mock_proc.stderr = io.BytesIO(b"Error opening rtsp://admin:TestSecretPass@192.168.100.6:10554/tcp/av0_0: timed out\n")
+        mock_proc.stdin = MagicMock()
+        mock_proc.stdout = None
+
+        with patch("core.recording_manager.subprocess.Popen", return_value=mock_proc):
+            ok, msg = self.mgr.start_recording("okam-3")
+            self.assertFalse(ok)
+            self.assertNotIn("TestSecretPass", msg)
+            mock_proc.wait.assert_called()
+            mock_proc.stdin.close.assert_called()
+
+    def test_alias_stop_detached_list_and_corrupt_finalization(self):
+        import io
+        from unittest.mock import MagicMock, patch
+
+        # Inactive tiny recording segment marked "recording" must finalize to "corrupt"
+        day_dir = os.path.join(self.mgr.storage_dir, "okam_1", "2026-10-29")
+        os.makedirs(day_dir, exist_ok=True)
+        tiny = os.path.join(day_dir, "okam_1_rec_20261029_120000_seg000.mp4")
+        with open(tiny, "wb") as f:
+            f.write(b"x" * 16)
+        rel = os.path.relpath(tiny, self.test_dir).replace("\\", "/")
+        self.mgr.index["seg0"] = {
+            "id": "seg0",
+            "cameraId": "okam_1",
+            "filePath": rel,
+            "fileSizeBytes": 16,
+            "status": "recording",
+        }
+        self.mgr.save_index()
+        recs = self.mgr.list_recordings(camera_id="okam-3")
+        self.assertEqual(len(recs), 1)
+        self.assertEqual(recs[0]["status"], "corrupt")
+        # Mutating returned dict must not mutate manager index
+        recs[0]["status"] = "hacked"
+        self.assertEqual(self.mgr.get_recording_item("seg0")["status"], "corrupt")
+
+        # Start via alias -> stop via alias -> second retry gets distinct session_prefix
+        live_proc = MagicMock()
+        live_proc.pid = 4002
+        live_proc.poll.return_value = None
+        live_proc.stderr = io.BytesIO(b"")
+        live_proc.stdin = MagicMock()
+
+        with patch("core.recording_manager.subprocess.Popen", return_value=live_proc), \
+             patch("core.recording_manager.subprocess.run"):
+            ok, _ = self.mgr.start_recording("okam-3")
+            self.assertTrue(ok)
+            p1 = self.mgr.active_sessions["okam_1"].session_prefix
+            ok2, _ = self.mgr.stop_recording("okam-3")
+            self.assertTrue(ok2)
+
+            ok3, _ = self.mgr.start_recording("okam_1")
+            self.assertTrue(ok3)
+            p2 = self.mgr.active_sessions["okam_1"].session_prefix
+            self.assertNotEqual(p1, p2)
+
+    def test_concurrent_starts_reserved_and_cancel_on_stop(self):
+        import io
+        import threading
+        from unittest.mock import MagicMock, patch
+
+        entered_sleep = threading.Event()
+        spawn_count = [0]
+
+        def make_proc(*args, **kwargs):
+            spawn_count[0] += 1
+            entered_sleep.set()
+            p = MagicMock()
+            p.pid = 5000 + spawn_count[0]
+            p.poll.return_value = None
+            p.stderr = io.BytesIO(b"")
+            p.stdin = MagicMock()
+            return p
+
+        with patch("core.recording_manager.subprocess.Popen", side_effect=make_proc), \
+             patch("core.recording_manager.subprocess.run"):
+            results = []
+            t1 = threading.Thread(target=lambda: results.append(self.mgr.start_recording("okam_1")))
+            t2 = threading.Thread(target=lambda: results.append(self.mgr.start_recording("okam-3")))
+            t1.start()
+            self.assertTrue(entered_sleep.wait(timeout=1.5))
+            t2.start()
+            # Ensure t2 hits the canonical pending-start reservation BEFORE cancelling t1
+            t2.join(timeout=1.5)
+            ok_stop, _ = self.mgr.stop_recording("okam_1")
+            self.assertTrue(ok_stop)
+            t1.join(timeout=2.0)
+            self.assertEqual(spawn_count[0], 1)
+            self.assertEqual(len(self.mgr.active_sessions), 0)
+            self.assertFalse(any(ok for ok, _ in results))
+
+
 if __name__ == "__main__":
     unittest.main()

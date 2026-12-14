@@ -273,5 +273,154 @@ class TestOfflineAlert(unittest.TestCase):
         self.assertEqual(alerts.call_count, 2)
 
 
+class TestPhase4HealthRegressions(unittest.TestCase):
+    def test_repeated_stale_snapshots_trigger_single_offline_alert(self):
+        from unittest.mock import Mock, patch
+
+        alerts = Mock()
+        monitor = CameraHealthMonitor(lambda: {}, on_offline=alerts)
+        tracker = CameraHealthTracker("stale-cam", "Stale Cam", 8081, thresholds={"frameFreshnessTimeoutSec": 6.0})
+        started = tracker.last_frame_advance_time
+
+        with patch("core.health_monitor.time.time", return_value=started + 1):
+            monitor._evaluate_camera(tracker, {"sourceFps": 15, "totalSourceFrames": 100}, b"x" * 200, True)
+        with patch("core.health_monitor.time.time", return_value=started + 20):
+            monitor._evaluate_camera(tracker, {"sourceFps": 15, "totalSourceFrames": 100}, b"x" * 200, True)
+        with patch("core.health_monitor.time.time", return_value=started + 25):
+            monitor._evaluate_camera(tracker, {"sourceFps": 15, "totalSourceFrames": 100}, b"x" * 200, True)
+
+        alerts.assert_called_once()
+        self.assertEqual(tracker.state, CameraHealthState.OFFLINE)
+
+    def test_zero_frame_tracker_transitions_to_offline_after_grace(self):
+        from unittest.mock import patch
+
+        tracker = CameraHealthTracker("zero-cam", "Zero Cam", 8081, thresholds={"frameFreshnessTimeoutSec": 6.0})
+        started = tracker.last_frame_advance_time
+
+        with patch("core.health_monitor.time.time", return_value=started + 10):
+            tracker.evaluate({"sourceFps": 0, "totalSourceFrames": 0}, None, True)
+        self.assertEqual(tracker.state, CameraHealthState.DEGRADED)
+
+        with patch("core.health_monitor.time.time", return_value=started + 18):
+            tracker.evaluate({"sourceFps": 0, "totalSourceFrames": 0}, None, True)
+        self.assertEqual(tracker.state, CameraHealthState.OFFLINE)
+        self.assertEqual(tracker.reason, "Decoder is running, but the camera source is sending no frames.")
+
+    def test_positive_counter_reset_and_worker_generation_reset(self):
+        from unittest.mock import patch
+
+        tracker = CameraHealthTracker("reset-cam", "Reset Cam", 8081, thresholds={"frameFreshnessTimeoutSec": 6.0})
+        started = tracker.last_frame_advance_time
+
+        with patch("core.health_monitor.time.time", return_value=started + 1):
+            tracker.evaluate({"sourceFps": 10, "totalSourceFrames": 500, "workerGeneration": 1}, None, True)
+        self.assertEqual(tracker.state, CameraHealthState.HEALTHY)
+
+        # Positive counter reset (worker restarted from lower count) advances freshness
+        with patch("core.health_monitor.time.time", return_value=started + 8):
+            tracker.evaluate({"sourceFps": 10, "totalSourceFrames": 5, "workerGeneration": 2}, None, True)
+        self.assertEqual(tracker.state, CameraHealthState.HEALTHY)
+        self.assertEqual(tracker.last_total_frames, 5)
+
+        # Explicit workerGeneration change resets baseline cleanly even when frames start at 0
+        with patch("core.health_monitor.time.time", return_value=started + 10):
+            tracker.evaluate({"sourceFps": 0, "totalSourceFrames": 0, "workerGeneration": 3}, None, True)
+        self.assertEqual(tracker.last_total_frames, 0)
+        self.assertEqual(tracker.last_worker_generation, 3)
+
+    def test_legacy_telemetry_zero_after_outage_and_stages_source_fps_priority(self):
+        from unittest.mock import patch
+
+        tracker = CameraHealthTracker("legacy-cam", "Legacy Cam", 8081, thresholds={"frameFreshnessTimeoutSec": 6.0})
+        started = tracker.last_frame_advance_time
+
+        with patch("core.health_monitor.time.time", return_value=started + 1):
+            tracker.evaluate(
+                {"sourceFps": 25, "stages": {"sourceFps": 0}, "totalSourceFrames": 100},
+                None,
+                True,
+            )
+        self.assertEqual(tracker.latest_metrics["fps"], 0.0)
+
+        # Outage clears streamFrozen cleanly
+        with patch("core.health_monitor.time.time", return_value=started + 8):
+            tracker.evaluate(None, None, True)
+        self.assertEqual(tracker.state, CameraHealthState.DEGRADED)
+        self.assertFalse(tracker.latest_checks["streamFrozen"])
+
+        # Legacy telemetry (no totalSourceFrames) sending sourceFps=0 enters OFFLINE after >3x timeout
+        legacy = CameraHealthTracker("legacy-2", "Legacy 2", 8081, thresholds={"frameFreshnessTimeoutSec": 6.0})
+        t0 = legacy.last_frame_advance_time
+        with patch("core.health_monitor.time.time", return_value=t0 + 1):
+            legacy.evaluate({"sourceFps": 12.0}, None, True)
+        self.assertEqual(legacy.state, CameraHealthState.HEALTHY)
+        with patch("core.health_monitor.time.time", return_value=t0 + 2):
+            legacy.evaluate(None, None, False)
+        with patch("core.health_monitor.time.time", return_value=t0 + 20):
+            legacy.evaluate({"sourceFps": 0.0}, None, True)
+        self.assertEqual(legacy.state, CameraHealthState.OFFLINE)
+        self.assertFalse(legacy.latest_checks["feedAlive"])
+
+    def test_malformed_metrics_clears_stream_frozen(self):
+        from unittest.mock import patch
+
+        tracker = CameraHealthTracker("bad-cam", "Bad Cam", 8081, thresholds={"frameFreshnessTimeoutSec": 6.0})
+        started = tracker.last_frame_advance_time
+
+        with patch("core.health_monitor.time.time", return_value=started + 1):
+            tracker.evaluate({"sourceFps": 15, "totalSourceFrames": 10}, None, True)
+        with patch("core.health_monitor.time.time", return_value=started + 10):
+            tracker.evaluate({"sourceFps": 15, "totalSourceFrames": 10}, None, True)
+        self.assertTrue(tracker.latest_checks["streamFrozen"])
+
+        with patch("core.health_monitor.time.time", return_value=started + 11):
+            tracker.evaluate(["not-a-dict"], None, True)
+        self.assertFalse(tracker.latest_checks["streamFrozen"])
+
+    def test_slow_poll_does_not_overlap_or_block_other_cameras(self):
+        import threading
+
+        started_slow = threading.Event()
+        release_slow = threading.Event()
+        slow_calls = []
+        fast_calls = []
+
+        monitor = CameraHealthMonitor(
+            lambda: {
+                "cameras": [
+                    {"id": "slow-cam", "name": "Slow Cam", "enabled": True, "port": 8081},
+                    {"id": "fast-cam", "name": "Fast Cam", "enabled": True, "port": 8082},
+                ]
+            },
+            global_thresholds={"pollIntervalSeconds": 0.05},
+        )
+
+        orig_eval = monitor._evaluate_camera
+
+        def fake_check_single(tracker, check_gen):
+            cid = tracker.camera_id
+            if cid == "slow-cam":
+                slow_calls.append(time.monotonic())
+                started_slow.set()
+                release_slow.wait(timeout=2.0)
+                return
+            fast_calls.append(time.monotonic())
+            orig_eval(tracker, {"sourceFps": 20, "totalSourceFrames": len(fast_calls)}, b"x" * 200, True, check_gen)
+
+        monitor._check_single_camera = fake_check_single
+        monitor.start()
+        try:
+            self.assertTrue(started_slow.wait(timeout=2.0))
+            deadline = time.monotonic() + 2.0
+            while len(fast_calls) < 2 and time.monotonic() < deadline:
+                time.sleep(0.03)
+            self.assertGreaterEqual(len(fast_calls), 2)
+            self.assertEqual(len(slow_calls), 1)
+        finally:
+            release_slow.set()
+            monitor.stop()
+
+
 if __name__ == "__main__":
     unittest.main()

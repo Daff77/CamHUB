@@ -5,6 +5,10 @@ echo ==================================================
 echo              Starting CamHUB Server               
 echo ==================================================
 echo.
-python -u server.py --port 3000
+if "%~1"=="" (
+  python -u server.py --port 3000
+) else (
+  python -u server.py %*
+)
 pause
 

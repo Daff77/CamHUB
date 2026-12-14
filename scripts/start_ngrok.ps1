@@ -2,8 +2,8 @@
 .SYNOPSIS
   CamHUB Ngrok Tunnel Launcher
 .DESCRIPTION
-  Launches an Ngrok public HTTPS tunnel to CamHUB (port 3000).
-  All 3 camera feeds, snapshots, and telemetry are routed through CamHUB's
+  Launches an Ngrok public HTTPS tunnel to CamHUB on the configured loopback port.
+  All camera feeds, snapshots, and telemetry are routed through CamHUB's
   built-in reverse proxy (/proxy/stream/<camera_id>), allowing full remote
   monitoring over a single HTTPS URL without Mixed Content errors.
 #>
@@ -11,10 +11,22 @@
 [CmdletBinding()]
 param(
   [int]$Port = 3000,
-  [string]$Authtoken = ""
+  [string]$Authtoken = "",
+  [int]$ReadinessTimeoutSeconds = 12,
+  [switch]$NonInteractive = $false
 )
 
-$ErrorActionPreference = "Continue"
+$ErrorActionPreference = "Stop"
+
+if ($Port -lt 1 -or $Port -gt 65535) {
+  Write-Host "[ERROR] Invalid -Port '$Port'. Must be between 1 and 65535." -ForegroundColor Red
+  exit 2
+}
+if ($ReadinessTimeoutSeconds -lt 1 -or $ReadinessTimeoutSeconds -gt 300) {
+  Write-Host "[ERROR] Invalid -ReadinessTimeoutSeconds '$ReadinessTimeoutSeconds'. Must be between 1 and 300." -ForegroundColor Red
+  exit 2
+}
+$isNonInteractive = $NonInteractive -or ($env:CAMHUB_NONINTERACTIVE -eq "1")
 
 $projectRoot = Split-Path $PSScriptRoot -Parent
 if (-not (Test-Path (Join-Path $projectRoot "server.py"))) {
@@ -35,30 +47,71 @@ if (-not $ngrokCmd) {
   Write-Host "  winget install ngrok" -ForegroundColor White
   Write-Host "  or download from: https://ngrok.com/download" -ForegroundColor White
   Write-Host ""
-  Read-Host "Press Enter to exit..."
+  if (-not $isNonInteractive) {
+    Read-Host "Press Enter to exit..."
+  }
   exit 1
 }
 
-# 2. Configure authtoken if passed as parameter
-if ($Authtoken) {
-  Write-Host "[SETUP] Configuring ngrok authtoken..." -ForegroundColor Gray
-  & ngrok config add-authtoken $Authtoken
-  if ($LASTEXITCODE -ne 0) {
-    Write-Host "[WARNING] Failed to set authtoken. Continuing anyway..." -ForegroundColor Yellow
+function Test-CamHubServerReady {
+  param([int]$TargetPort)
+  try {
+    $req = [System.Net.HttpWebRequest]::Create("http://127.0.0.1:$TargetPort/api/auth/session")
+    $req.Method = "GET"
+    $req.Timeout = 500
+    $req.ReadWriteTimeout = 500
+    $req.AllowAutoRedirect = $false
+    $resp = $req.GetResponse()
+    try {
+      if ([int]$resp.StatusCode -ne 200) {
+        return $false
+      }
+      $reader = New-Object System.IO.StreamReader($resp.GetResponseStream())
+      try {
+        $body = $reader.ReadToEnd()
+        return ($body -match '"authenticated"\s*:') -and ($body -match '"setupRequired"\s*:')
+      } finally {
+        $reader.Dispose()
+      }
+    } finally {
+      $resp.Dispose()
+    }
+  } catch {
+    return $false
   }
 }
 
-# 3. Check if CamHUB server is running on port 3000
-$tcp = Test-NetConnection -ComputerName 127.0.0.1 -Port $Port -InformationLevel Quiet -WarningAction SilentlyContinue
-if (-not $tcp) {
-  Write-Host "[INFO] CamHUB server is not detected on port $Port." -ForegroundColor Yellow
+# 2. Check / launch CamHUB server on 127.0.0.1:$Port with readiness poll + crash detection
+if (-not (Test-CamHubServerReady -TargetPort $Port)) {
+  Write-Host "[INFO] CamHUB server is not detected on 127.0.0.1:$Port." -ForegroundColor Yellow
   Write-Host "[INFO] Starting CamHUB host server in background..." -ForegroundColor Gray
-  Start-Process python -ArgumentList "-u server.py --port $Port" -WorkingDirectory $projectRoot -WindowStyle Minimized
-  Start-Sleep -Seconds 2
-} else {
-  Write-Host "[OK] CamHUB server is active on http://127.0.0.1:$Port" -ForegroundColor Green
+  $pyArgs = @("-u", "server.py", "--port", "$Port")
+  $pyCmd = Get-Command python -ErrorAction SilentlyContinue
+  $pyExe = if ($pyCmd) { $pyCmd.Source } else { "python" }
+  $pyProc = Start-Process -FilePath $pyExe -ArgumentList $pyArgs -WorkingDirectory $projectRoot -WindowStyle Minimized -PassThru
+  $deadline = (Get-Date).AddSeconds($ReadinessTimeoutSeconds)
+  $ready = $false
+  while ((Get-Date) -lt $deadline) {
+    if ($pyProc.HasExited) {
+      Write-Host "[ERROR] CamHUB server exited prematurely with code $($pyProc.ExitCode)." -ForegroundColor Red
+      exit 1
+    }
+    if (Test-CamHubServerReady -TargetPort $Port) {
+      $ready = $true
+      break
+    }
+    Start-Sleep -Milliseconds 250
+  }
+  if (-not $ready) {
+    if (-not $pyProc.HasExited) {
+      Stop-Process -Id $pyProc.Id -Force -ErrorAction SilentlyContinue
+    }
+    Write-Host "[ERROR] Timed out waiting for CamHUB server on 127.0.0.1:$Port." -ForegroundColor Red
+    exit 1
+  }
 }
 
+Write-Host "[OK] CamHUB server is active on http://127.0.0.1:$Port" -ForegroundColor Green
 Write-Host ""
 Write-Host "--------------------------------------------------" -ForegroundColor DarkGray
 Write-Host " [1] Single HTTPS URL covers Dashboard + All Feeds" -ForegroundColor Green
@@ -70,11 +123,23 @@ Write-Host "Starting Ngrok tunnel..." -ForegroundColor Cyan
 Write-Host "Press Ctrl + C anytime in this window to stop." -ForegroundColor DarkGray
 Write-Host ""
 
-# 4. Launch ngrok
-$configPath = Join-Path $projectRoot "config\ngrok.yml"
-if (Test-Path $configPath) {
-  & ngrok start --config $configPath camhub
-} else {
-  & ngrok http $Port --host-header="localhost:$Port"
+# 3. Scope transient authtoken cleanly via NGROK_AUTHTOKEN (default ngrok user config still applies)
+$hadPrevToken = Test-Path Env:NGROK_AUTHTOKEN
+$prevToken = if ($hadPrevToken) { $env:NGROK_AUTHTOKEN } else { $null }
+$exitCode = 0
+try {
+  if ($Authtoken) {
+    $env:NGROK_AUTHTOKEN = $Authtoken
+  }
+  $ErrorActionPreference = "Continue"
+  & ngrok http "http://127.0.0.1:$Port" --host-header=rewrite --inspect=false
+  $exitCode = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 0 }
+} finally {
+  if ($hadPrevToken) {
+    $env:NGROK_AUTHTOKEN = $prevToken
+  } elseif (Test-Path Env:NGROK_AUTHTOKEN) {
+    Remove-Item Env:NGROK_AUTHTOKEN -ErrorAction SilentlyContinue
+  }
 }
 
+exit $exitCode

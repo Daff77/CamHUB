@@ -187,5 +187,118 @@ class TestNotificationCenter(unittest.TestCase):
         self.assertTrue(len(sim["title"]) > 0)
 
 
+class TestPhase10NotificationCenterFixes(unittest.TestCase):
+    def setUp(self):
+        self.test_dir = tempfile.mkdtemp(prefix="camhub_notif_p10_")
+
+    def tearDown(self):
+        shutil.rmtree(self.test_dir, ignore_errors=True)
+
+    def test_deep_merge_plain_text_telegram_and_drain_on_stop(self):
+        from unittest.mock import patch
+
+        cfg = {
+            "notifications": {
+                "telegram": {"enabled": True, "botToken": "123456:TokenValueForTest12345", "chatId": "999"},
+                "categories": {"camera_offline": {"telegram": True}},
+                "cooldownsSeconds": {"camera_offline": 60},
+            }
+        }
+        sent_payloads = []
+
+        class FakeResp:
+            status = 200
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+
+        def fake_urlopen(req, timeout=3.0):
+            sent_payloads.append(json.loads(req.data.decode("utf-8")))
+            return FakeResp()
+
+        with patch("core.notification_center.urlopen", side_effect=fake_urlopen):
+            nc = NotificationCenter(lambda: cfg, base_dir=self.test_dir)
+            merged = nc.get_config()
+            self.assertIn("low_fps", merged["categories"])
+            self.assertEqual(merged["categories"]["camera_offline"]["minSeverity"], "critical")
+            self.assertIn("low_fps", merged["cooldownsSeconds"])
+
+            nc.notify(
+                "camera_offline",
+                "okam_2",
+                "O-Kam_2 [PTZ]*",
+                "critical",
+                "Cam_Offline *Test*",
+                "Detail with _underscores_ and [brackets]",
+            )
+            nc.stop(drain_timeout=2.0)
+
+        self.assertEqual(len(sent_payloads), 1)
+        self.assertNotIn("parse_mode", sent_payloads[0])
+        self.assertIn("O-Kam_2 [PTZ]*", sent_payloads[0]["text"])
+
+    def test_retention_pruning_cooldown_reload_and_atomic_failure_preservation(self):
+        import time
+        from unittest.mock import patch
+
+        store_dir = os.path.join(self.test_dir, "notifications")
+        os.makedirs(store_dir, exist_ok=True)
+        store_file = os.path.join(store_dir, "notifications.json")
+
+        now_ms = int(time.time() * 1000)
+        old_ms = int((time.time() - 20 * 86400) * 1000)
+        with open(store_file, "w", encoding="utf-8") as f:
+            json.dump([
+                {
+                    "id": "old_1",
+                    "timestamp": old_ms,
+                    "lastOccurred": old_ms,
+                    "category": "camera_offline",
+                    "severity": "critical",
+                    "cameraId": "cam-old",
+                    "cameraName": "Old",
+                    "title": "Old",
+                    "message": "Old",
+                    "acknowledged": False,
+                    "count": 1,
+                },
+                {
+                    "id": "fresh_1",
+                    "timestamp": old_ms,
+                    "lastOccurred": now_ms - 5000,
+                    "category": "camera_offline",
+                    "severity": "critical",
+                    "cameraId": "cam-fresh",
+                    "cameraName": "Fresh",
+                    "title": "Fresh",
+                    "message": "Fresh",
+                    "acknowledged": False,
+                    "count": 1,
+                },
+            ], f)
+
+        cfg = {"notifications": {"retentionDays": 14, "cooldownsSeconds": {"camera_offline": 60}}}
+        nc = NotificationCenter(lambda: cfg, base_dir=self.test_dir)
+        try:
+            ids = [n["id"] for n in nc.list_notifications()]
+            self.assertEqual(ids, ["fresh_1"])
+
+            # Cooldown restored on reload: second alert groups into fresh_1 instead of duplicating
+            n_grp = nc.notify("camera_offline", "cam-fresh", "Fresh", "critical", "Fresh", "Repeat")
+            self.assertEqual(n_grp["id"], "fresh_1")
+            self.assertEqual(n_grp["count"], 2)
+
+            # Atomic failure on os.replace preserves previous on-disk JSON intact
+            with patch("core.notification_center.os.replace", side_effect=OSError("disk locked")):
+                nc.notify("low_fps", "cam-2", "Cam 2", "warning", "Low FPS", "Drop")
+            with open(store_file, "r", encoding="utf-8") as f:
+                disk_items = json.load(f)
+            self.assertEqual(len(disk_items), 1)
+            self.assertEqual(disk_items[0]["id"], "fresh_1")
+        finally:
+            nc.stop()
+
+
 if __name__ == "__main__":
     unittest.main()

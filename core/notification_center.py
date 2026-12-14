@@ -8,6 +8,7 @@ Supports optional, non-blocking, credential-redacted Telegram bot notifications.
 
 import os
 import sys
+import copy
 import time
 import json
 import uuid
@@ -18,6 +19,8 @@ from datetime import datetime
 from typing import Dict, List, Any, Optional, Tuple
 from urllib.request import Request, urlopen
 from urllib.error import URLError, HTTPError
+
+from core.credential_redaction import redact_text
 
 logger = logging.getLogger("CamHub.Notifications")
 
@@ -64,18 +67,11 @@ SEVERITY_LEVELS = {
     "critical": 3
 }
 
+
 def sanitize_text(text: str) -> str:
     """Strip passwords, RTSP credentials, and API tokens from notification messages."""
-    if not text:
-        return ""
-    import re
-    # Mask URL credentials: http://user:pass@host -> http://user:***@host
-    text = re.sub(r'://([^:]+):([^@]+)@', r'://\1:***@', text)
-    # Mask CLI arguments: --password Secret123 -> --password ***
-    text = re.sub(r'(--password\s+)[^\s]+', r'\1***', text, flags=re.IGNORECASE)
-    # Mask bot tokens: 123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11 -> [BOT_TOKEN_REDACTED]
-    text = re.sub(r'\b\d{8,11}:[A-Za-z0-9_-]{20,50}\b', '[BOT_TOKEN_REDACTED]', text)
-    return text
+    return redact_text(text, cli_mask="***", query_mask="***")
+
 
 def mask_token(token: str) -> str:
     """Mask token string showing only first 4 and last 3 characters."""
@@ -100,14 +96,16 @@ class NotificationCenter:
 
         self.lock = threading.RLock()
         self.notifications: List[Dict[str, Any]] = []
-        self._load_notifications()
-
-        # Cooldown & deduplication tracker: (category, camera_id) -> dict(id, last_time, count)
         self.cooldown_tracker: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        self._load_notifications()
 
         # Telegram async dispatch queue & worker
         self.telegram_queue = queue.Queue(maxsize=50)
         self.running = True
+        self._accepting_telegram = True
+        self._in_flight_telegram = False
+        self.last_stop_undelivered = 0
+        self._stop_event = threading.Event()
         self.telegram_thread = threading.Thread(
             target=self._telegram_worker,
             name="CamHub-TelegramDispatcher",
@@ -116,53 +114,138 @@ class NotificationCenter:
         self.telegram_thread.start()
 
     def get_config(self) -> Dict[str, Any]:
-        """Merge configured notification options with defaults."""
-        full_cfg = self.config_provider()
-        cfg = dict(DEFAULT_NOTIF_CONFIG)
-        user_cfg = full_cfg.get("notifications", {})
-        cfg.update(user_cfg)
+        """Deep-merge configured notification options with defaults."""
+        full_cfg = self.config_provider() or {}
+        user_cfg = full_cfg.get("notifications") if isinstance(full_cfg.get("notifications"), dict) else {}
+
+        cfg = copy.deepcopy(DEFAULT_NOTIF_CONFIG)
+        for k in ("enabled", "maxStoredCount", "retentionDays"):
+            if k in user_cfg and user_cfg[k] is not None:
+                cfg[k] = user_cfg[k]
+
+        # Deep-merge cooldownsSeconds (supporting legacy 'cooldowns' key too)
+        cd = dict(DEFAULT_COOLDOWNS)
+        if isinstance(user_cfg.get("cooldowns"), dict):
+            cd.update({k: v for k, v in user_cfg["cooldowns"].items() if v is not None})
+        if isinstance(user_cfg.get("cooldownsSeconds"), dict):
+            cd.update({k: v for k, v in user_cfg["cooldownsSeconds"].items() if v is not None})
+        cfg["cooldownsSeconds"] = cd
+
+        # Deep-merge per-category config (preserving defaults for unspecified keys)
+        cats = copy.deepcopy(DEFAULT_CATEGORIES_CONFIG)
+        user_cats = user_cfg.get("categories") if isinstance(user_cfg.get("categories"), dict) else {}
+        for cat_name, cat_val in user_cats.items():
+            if isinstance(cat_val, dict):
+                base_cat = dict(cats.get(cat_name, {"enabled": True, "telegram": True, "minSeverity": "info"}))
+                base_cat.update({k: v for k, v in cat_val.items() if v is not None})
+                if "minSeverity" not in cat_val and "severity" in cat_val:
+                    base_cat["minSeverity"] = cat_val["severity"]
+                cats[cat_name] = base_cat
+        cfg["categories"] = cats
+
+        # Deep-merge telegram config
+        tg = dict(DEFAULT_NOTIF_CONFIG["telegram"])
+        if isinstance(user_cfg.get("telegram"), dict):
+            tg.update({k: v for k, v in user_cfg["telegram"].items() if v is not None})
+        cfg["telegram"] = tg
+
         return cfg
 
+    def _prune_expired_locked(self, cfg: Optional[Dict[str, Any]] = None) -> bool:
+        """Enforce retentionDays based on lastOccurred (falling back to timestamp). Lock must be held."""
+        if cfg is None:
+            cfg = self.get_config()
+        try:
+            retention_days = float(cfg.get("retentionDays", 14) or 14)
+        except (ValueError, TypeError):
+            retention_days = 14.0
+        if retention_days <= 0:
+            return False
+
+        cutoff_ms = (time.time() - retention_days * 86400.0) * 1000.0
+        before = len(self.notifications)
+        self.notifications = [
+            n for n in self.notifications
+            if isinstance(n, dict) and float(n.get("lastOccurred") or n.get("timestamp") or 0) >= cutoff_ms
+        ]
+        max_stored = int(cfg.get("maxStoredCount", 300) or 300)
+        if max_stored > 0 and len(self.notifications) > max_stored:
+            self.notifications = self.notifications[:max_stored]
+        return len(self.notifications) != before
+
+    def _rebuild_cooldown_tracker_locked(self) -> None:
+        """Rebuild cooldown state from surviving notifications after load/prune."""
+        self.cooldown_tracker.clear()
+        for n in self.notifications:
+            if not isinstance(n, dict):
+                continue
+            cat = n.get("category")
+            cid = n.get("cameraId")
+            nid = n.get("id")
+            if not (cat and cid and nid):
+                continue
+            last_ms = float(n.get("lastOccurred") or n.get("timestamp") or 0)
+            last_sec = last_ms / 1000.0
+            key = (cat, cid)
+            existing = self.cooldown_tracker.get(key)
+            if existing is None or last_sec > existing["last_sec"]:
+                self.cooldown_tracker[key] = {
+                    "notif_id": nid,
+                    "last_sec": last_sec,
+                    "count": int(n.get("count", 1) or 1),
+                }
+
     def _load_notifications(self):
-        """Load stored notifications from disk."""
-        if os.path.exists(self.storage_file):
-            try:
-                with open(self.storage_file, "r", encoding="utf-8") as f:
-                    content = f.read().strip()
-                if content:
-                    parsed = json.loads(content)
-                    self.notifications = parsed if isinstance(parsed, list) else []
-                else:
+        """Load stored notifications from disk, enforce retentionDays, and restore cooldown state."""
+        with self.lock:
+            if os.path.exists(self.storage_file):
+                try:
+                    with open(self.storage_file, "r", encoding="utf-8") as f:
+                        content = f.read().strip()
+                    if content:
+                        parsed = json.loads(content)
+                        self.notifications = parsed if isinstance(parsed, list) else []
+                    else:
+                        self.notifications = []
+                except Exception as e:
+                    logger.error(f"[NOTIF] Error reading notifications index: {e}")
                     self.notifications = []
-            except Exception as e:
-                logger.error(f"[NOTIF] Error reading notifications index: {e}")
+            else:
                 self.notifications = []
-        else:
-            self.notifications = []
+
+            pruned = self._prune_expired_locked()
+            self._rebuild_cooldown_tracker_locked()
+            if pruned and os.path.exists(self.storage_file):
+                self._save_notifications()
 
     def _save_notifications(self):
-        """Atomically persist notifications to disk."""
+        """True atomic persistence: write temp + fsync + os.replace without truncating old file on failure."""
         with self.lock:
+            tmp_file = f"{self.storage_file}.tmp.{os.getpid()}.{threading.get_ident()}"
             try:
-                tmp_file = f"{self.storage_file}.tmp.{os.getpid()}.{threading.get_ident()}"
                 with open(tmp_file, "w", encoding="utf-8") as f:
                     json.dump(self.notifications, f, indent=2)
-                for _ in range(3):
+                    f.flush()
+                    os.fsync(f.fileno())
+                last_err = None
+                for _ in range(5):
                     try:
                         os.replace(tmp_file, self.storage_file)
+                        last_err = None
                         break
-                    except OSError:
-                        time.sleep(0.05)
-                else:
-                    with open(self.storage_file, "w", encoding="utf-8") as f:
-                        json.dump(self.notifications, f, indent=2)
-                    if os.path.exists(tmp_file):
-                        try:
-                            os.remove(tmp_file)
-                        except:
-                            pass
+                    except OSError as e:
+                        last_err = e
+                        time.sleep(0.03)
+                if last_err is not None:
+                    raise last_err
             except Exception as e:
-                logger.error(f"[NOTIF] Error saving notifications: {e}")
+                logger.error(f"[NOTIF] Error saving notifications atomically: {e}")
+            finally:
+                if os.path.exists(tmp_file):
+                    try:
+                        os.remove(tmp_file)
+                    except OSError:
+                        pass
 
     def notify(
         self,
@@ -182,43 +265,39 @@ class NotificationCenter:
         if not cfg.get("enabled", True):
             return None
 
-        # Verify category configuration
         cat_cfg = cfg.get("categories", {}).get(category, {})
         if not cat_cfg.get("enabled", True):
             return None
 
-        # Severity filter check
         min_sev = cat_cfg.get("minSeverity", "info")
         if SEVERITY_LEVELS.get(severity, 1) < SEVERITY_LEVELS.get(min_sev, 1):
             return None
 
         clean_title = sanitize_text(title)
         clean_msg = sanitize_text(message)
-        now_ts = int(time.time() * 1000)
         now_sec = time.time()
+        now_ts = int(now_sec * 1000)
 
-        # Cooldown check & deduplication
         cooldowns = cfg.get("cooldownsSeconds", DEFAULT_COOLDOWNS)
-        cd_limit = cooldowns.get(category, DEFAULT_COOLDOWNS.get(category, 120.0))
+        cd_limit = float(cooldowns.get(category, DEFAULT_COOLDOWNS.get(category, 120.0)))
         key = (category, camera_id)
 
         with self.lock:
+            self._prune_expired_locked(cfg)
             tracker = self.cooldown_tracker.get(key)
             if tracker and (now_sec - tracker["last_sec"]) < cd_limit:
-                # Deduplicate: update existing notification
                 notif_id = tracker["notif_id"]
-                existing = next((n for n in self.notifications if n["id"] == notif_id), None)
+                existing = next((n for n in self.notifications if n.get("id") == notif_id), None)
                 if existing:
                     existing["count"] = existing.get("count", 1) + 1
                     existing["lastOccurred"] = now_ts
                     existing["message"] = clean_msg
-                    existing["acknowledged"] = False  # un-acknowledge on repeat
+                    existing["acknowledged"] = False
                     tracker["last_sec"] = now_sec
                     tracker["count"] += 1
                     self._save_notifications()
-                    return existing
+                    return dict(existing)
 
-            # Cooldown passed or first occurrence: create new notification
             notif_id = f"notif_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
             notif_record = {
                 "id": notif_id,
@@ -238,8 +317,7 @@ class NotificationCenter:
             }
 
             self.notifications.insert(0, notif_record)
-            # Cap maximum stored notifications
-            max_stored = cfg.get("maxStoredCount", 300)
+            max_stored = int(cfg.get("maxStoredCount", 300) or 300)
             if len(self.notifications) > max_stored:
                 self.notifications = self.notifications[:max_stored]
 
@@ -250,16 +328,17 @@ class NotificationCenter:
             }
             self._save_notifications()
 
-        # Enqueue external notification (Telegram) if enabled
         tg_cfg = cfg.get("telegram", {})
         if tg_cfg.get("enabled", False) and cat_cfg.get("telegram", True):
             self._dispatch_telegram(notif_record, tg_cfg)
 
-        return notif_record
+        return dict(notif_record)
 
     def _dispatch_telegram(self, notif: Dict[str, Any], tg_cfg: Dict[str, Any]):
-        """Safely enqueue notification to Telegram dispatch queue."""
-        bot_token = tg_cfg.get("botToken", "").strip()
+        """Safely enqueue plain-text notification to Telegram dispatch queue."""
+        if not self._accepting_telegram or not self.running:
+            return
+        bot_token = str(tg_cfg.get("botToken", "")).strip()
         chat_id = str(tg_cfg.get("chatId", "")).strip()
 
         if not bot_token or not chat_id:
@@ -272,15 +351,16 @@ class NotificationCenter:
         }
         icon = icon_map.get(notif["severity"], "🔔")
 
+        # Send plain text (no parse_mode) so special chars like '_', '*', '[' never cause HTTP 400
         msg_lines = [
-            f"{icon} *CamHUB Alert:* {notif['title']}",
-            f"*Severity:* `{notif['severity'].upper()}`",
-            f"*Camera:* {notif['cameraName']} (`{notif['cameraId']}`)",
-            f"*Time:* {notif['isoTime']}",
-            f"*Detail:* {notif['message']}"
+            f"{icon} CamHUB Alert: {notif['title']}",
+            f"Severity: {notif['severity'].upper()}",
+            f"Camera: {notif['cameraName']} ({notif['cameraId']})",
+            f"Time: {notif['isoTime']}",
+            f"Detail: {notif['message']}"
         ]
         if notif.get("count", 1) > 1:
-            msg_lines.append(f"*Repeats:* {notif['count']} times")
+            msg_lines.append(f"Repeats: {notif['count']} times")
 
         text = "\n".join(msg_lines)
         try:
@@ -295,47 +375,61 @@ class NotificationCenter:
         except queue.Full:
             logger.warning("[NOTIF] Telegram dispatch queue full, dropped alert.")
 
+    def _deliver_telegram_task(self, task: Dict[str, Any]):
+        bot_token = task["botToken"]
+        chat_id = task["chatId"]
+        text = task["text"]
+        timeout = float(task.get("timeout", 3.0) or 3.0)
+        max_retries = int(task.get("retries", 2) or 0)
+
+        url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
+        payload = json.dumps({
+            "chat_id": chat_id,
+            "text": text,
+            "disable_web_page_preview": True
+        }).encode("utf-8")
+
+        req = Request(url, data=payload, headers={
+            "Content-Type": "application/json",
+            "User-Agent": "CamHUB-Notifier/1.0"
+        })
+
+        for attempt in range(max_retries + 1):
+            try:
+                with urlopen(req, timeout=timeout) as resp:
+                    if resp.status == 200:
+                        print(f"[NOTIF] Telegram accepted alert {task['notificationId']}.", flush=True)
+                        return
+            except (HTTPError, URLError, Exception) as e:
+                if attempt < max_retries and not self._stop_event.is_set():
+                    self._stop_event.wait(1.5 * (attempt + 1))
+                else:
+                    logger.warning(f"[NOTIF] Failed to send Telegram alert after {attempt + 1} attempts: {type(e).__name__}")
+                    return
+
     def _telegram_worker(self):
         """Asynchronous worker for executing Telegram webhook delivery."""
-        while self.running:
+        while True:
             try:
-                task = self.telegram_queue.get(timeout=0.5)
+                task = self.telegram_queue.get(timeout=0.3)
             except queue.Empty:
+                if not self.running:
+                    break
                 continue
 
-            if task is None or not self.running:
+            if task is None:
+                # Drain sentinel: exit worker once reached
                 break
 
-            bot_token = task["botToken"]
-            chat_id = task["chatId"]
-            text = task["text"]
-            timeout = task.get("timeout", 3.0)
-            max_retries = task.get("retries", 2)
-
-            url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
-            payload = json.dumps({
-                "chat_id": chat_id,
-                "text": text,
-                "parse_mode": "Markdown",
-                "disable_web_page_preview": True
-            }).encode("utf-8")
-
-            req = Request(url, data=payload, headers={
-                "Content-Type": "application/json",
-                "User-Agent": "CamHUB-Notifier/1.0"
-            })
-
-            for attempt in range(max_retries + 1):
+            try:
+                self._in_flight_telegram = True
+                self._deliver_telegram_task(task)
+            finally:
+                self._in_flight_telegram = False
                 try:
-                    with urlopen(req, timeout=timeout) as resp:
-                        if resp.status == 200:
-                            print(f"[NOTIF] Telegram accepted alert {task['notificationId']}.", flush=True)
-                            break
-                except (HTTPError, URLError, Exception) as e:
-                    if attempt < max_retries:
-                        time.sleep(1.5 * (attempt + 1))
-                    else:
-                        logger.warning(f"[NOTIF] Failed to send Telegram alert after {max_retries + 1} attempts: {type(e).__name__}")
+                    self.telegram_queue.task_done()
+                except ValueError:
+                    pass
 
     def list_notifications(
         self,
@@ -348,7 +442,7 @@ class NotificationCenter:
     ) -> List[Dict[str, Any]]:
         """Filter and retrieve stored notifications."""
         with self.lock:
-            items = list(self.notifications)
+            items = [dict(i) for i in self.notifications]
 
         if severity:
             items = [i for i in items if i.get("severity") == severity]
@@ -369,7 +463,7 @@ class NotificationCenter:
         ack_count = 0
         with self.lock:
             for n in self.notifications:
-                if all_unread or (notification_id and n["id"] == notification_id):
+                if all_unread or (notification_id and n.get("id") == notification_id):
                     if not n.get("acknowledged", False):
                         n["acknowledged"] = True
                         n["acknowledgedAt"] = now_ts
@@ -388,8 +482,10 @@ class NotificationCenter:
                 self.cooldown_tracker.clear()
             elif notification_id:
                 initial = len(self.notifications)
-                self.notifications = [n for n in self.notifications if n["id"] != notification_id]
+                self.notifications = [n for n in self.notifications if n.get("id") != notification_id]
                 deleted = initial - len(self.notifications)
+                if deleted > 0:
+                    self._rebuild_cooldown_tracker_locked()
 
             if deleted > 0:
                 self._save_notifications()
@@ -433,7 +529,7 @@ class NotificationCenter:
         severity: str = "warning",
         title: Optional[str] = None,
         message: Optional[str] = None
-    ) -> Dict[str, Any]:
+    ) -> Optional[Dict[str, Any]]:
         """Generate a simulated notification for end-to-end testing."""
         default_titles = {
             "camera_offline": f"Camera '{camera_name}' is offline",
@@ -471,9 +567,9 @@ class NotificationCenter:
         )
 
     def test_telegram_connection(self, bot_token: str, chat_id: str) -> Tuple[bool, str]:
-        """Safely test Telegram bot credentials without leaking token in logs."""
-        clean_token = bot_token.strip()
-        clean_chat = chat_id.strip()
+        """Safely test Telegram bot credentials as plain text without leaking token in logs."""
+        clean_token = str(bot_token or "").strip()
+        clean_chat = str(chat_id or "").strip()
 
         if not clean_token or not clean_chat:
             return False, "Bot token and Chat ID are both required"
@@ -481,8 +577,7 @@ class NotificationCenter:
         url = f"https://api.telegram.org/bot{clean_token}/sendMessage"
         payload = json.dumps({
             "chat_id": clean_chat,
-            "text": "🔔 *CamHUB Notification Test*\nYour Telegram bot is successfully connected to CamHUB!",
-            "parse_mode": "Markdown"
+            "text": "🔔 CamHUB Notification Test\nYour Telegram bot is successfully connected to CamHUB!"
         }).encode("utf-8")
 
         req = Request(url, data=payload, headers={
@@ -499,17 +594,39 @@ class NotificationCenter:
             try:
                 err_data = json.loads(he.read().decode())
                 return False, f"Telegram error: {err_data.get('description', he.reason)}"
-            except:
+            except Exception:
                 return False, f"Telegram HTTP error: {he.code} {he.reason}"
         except Exception as e:
             return False, f"Connection failed: {sanitize_text(str(e))}"
 
-    def stop(self):
-        """Stop background worker cleanly."""
+    def _count_pending_telegram(self) -> int:
+        pending = 0
+        try:
+            with self.telegram_queue.mutex:
+                pending = sum(1 for item in self.telegram_queue.queue if item is not None)
+        except Exception:
+            pending = self.telegram_queue.qsize()
+        if self._in_flight_telegram:
+            pending += 1
+        return pending
+
+    def stop(self, drain_timeout: float = 3.0) -> Dict[str, Any]:
+        """Close Telegram intake, drain pending deliveries up to a finite budget, and persist."""
+        self._accepting_telegram = False
+        self._stop_event.set()
         self.running = False
         try:
             self.telegram_queue.put_nowait(None)
         except queue.Full:
             pass
+        t = self.telegram_thread
+        if t and t is not threading.current_thread() and t.is_alive():
+            t.join(timeout=max(0.2, float(drain_timeout)))
+        undelivered = self._count_pending_telegram()
+        self.last_stop_undelivered = undelivered
+        if undelivered > 0:
+            logger.warning(
+                f"[NOTIF] Telegram drain deadline reached with {undelivered} pending delivery(s) remaining."
+            )
         self._save_notifications()
-
+        return {"drained": undelivered == 0, "pending": undelivered}

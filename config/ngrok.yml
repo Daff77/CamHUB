@@ -1,9 +1,7 @@
 version: "2"
-authtoken_from_env: true
 tunnels:
   camhub:
     proto: http
-    addr: 3000
+    addr: http://127.0.0.1:3000
     host_header: rewrite
     inspect: false
-

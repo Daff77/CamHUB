@@ -6,6 +6,7 @@ role-authorized REST APIs to control and monitor camera processes, recordings, a
 
 import os
 import sys
+import math
 import json
 import time
 import shutil
@@ -15,8 +16,9 @@ import subprocess
 import threading
 import re
 from datetime import datetime
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import urlparse, parse_qs, quote
 from urllib.request import Request, urlopen
+from urllib.error import HTTPError, URLError
 from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
 from typing import Optional, Tuple, Type
 
@@ -40,11 +42,11 @@ from core.storage_manager import CamHubStorageManager
 from core.notification_center import NotificationCenter
 from core.diagnostics_service import CamHubDiagnosticsService
 from core.ptz_service import CamHubPTZService
+from core.camera_config import resolve_camera
 from core.auth_manager import AuthManager, get_required_permission
-from core.env_config import load_dotenv_file, expand_env_vars, load_json_config_with_env
+from core.env_config import load_dotenv_file, expand_env_vars, load_json_config_with_env, get_effective_environ
 
-# Load local .env secrets if present (never overwrites explicit process env vars)
-load_dotenv_file(os.path.join(BASE_DIR, ".env"), override=False)
+# Keep .env values dynamic per config/auth read rather than mutating process os.environ at import time.
 
 # Config file discovery: config/services_config.json first, fallback to root
 CONFIG_FILE = os.path.join(CONFIG_DIR, "services_config.json")
@@ -186,7 +188,12 @@ class CamHubRuntime:
             base_dir=self.base_dir,
             storage_manager=self.storage_manager,
         )
-        self.motion_service = MotionDetectorService(_motion_cfg_provider, base_dir=self.base_dir)
+        self.motion_service = MotionDetectorService(
+            _motion_cfg_provider,
+            base_dir=self.base_dir,
+            recording_manager=self.recording_manager,
+            storage_manager=self.storage_manager,
+        )
         self.storage_manager.attach_managers(
             recording_manager=self.recording_manager,
             motion_service=self.motion_service,
@@ -290,13 +297,13 @@ class CamHubRuntime:
 
     def stop_background_services(self, shutdown_children: bool = True) -> None:
         self.health_monitor.stop()
-        self.notification_center.stop()
         self.storage_manager.stop()
         self.motion_service.stop()
         self.recording_manager.stop()
         if shutdown_children:
             self.manager.shutdown_all()
         self.manager.stop()
+        self.notification_center.stop()
 
 
 _RUNTIME_LOCK = threading.Lock()
@@ -575,26 +582,52 @@ class CamHubHandler(SimpleHTTPRequestHandler):
             return
         super().do_HEAD()
 
+    @staticmethod
+    def _resolve_camera_upstream_path(cam: dict, canonical_cid: str, field: str, okam_suffix: str, legacy_default: str) -> str:
+        explicit = cam.get(field)
+        if isinstance(explicit, str) and explicit.strip().startswith("/"):
+            return explicit.strip()
+        if cam.get("type") == "okam" or canonical_cid in ("okam_1", "okam_2", "okam_3") or str(canonical_cid).startswith("okam_"):
+            return f"/api/cameras/{canonical_cid}/{okam_suffix}"
+        return legacy_default
+
+    @staticmethod
+    def _parse_finite_duration(raw_val, default: float, *, require_positive: bool = False) -> float:
+        if raw_val is None or (isinstance(raw_val, str) and not raw_val.strip()):
+            return float(default)
+        if isinstance(raw_val, bool):
+            raise ValueError("Duration must be a finite number")
+        try:
+            fval = float(raw_val)
+        except (ValueError, TypeError):
+            raise ValueError("Duration must be a finite number")
+        if not math.isfinite(fval):
+            raise ValueError("Duration must be finite")
+        if require_positive:
+            if fval <= 0:
+                raise ValueError("Duration must be greater than 0")
+            return fval
+        if fval < 0:
+            raise ValueError("Duration must be non-negative")
+        return fval
+
     def proxy_mjpeg_stream(self, camera_id):
         cfg = self.rt.config_provider()
-        cam = next((c for c in cfg.get("cameras", []) if c.get("id") == camera_id or camera_id in c.get("aliases", [])), None)
+        cam = resolve_camera(cfg.get("cameras", []), camera_id)
         if not cam:
             self.send_json(404, {"error": f"Camera '{camera_id}' not found in configuration"})
             return
 
+        canonical_cid = cam.get("id") or camera_id
         port = cam.get("port")
         if not port or not is_port_open(port):
-            self.send_json(503, {"error": f"Camera '{camera_id}' decoder service is offline on port {port}"})
+            self.send_json(503, {"error": f"Camera '{canonical_cid}' decoder service is offline on port {port}"})
             return
 
-        if camera_id in ("okam_1", "okam_2", "okam_3") or camera_id.startswith("okam_"):
-            stream_path = f"/api/cameras/{camera_id}/stream.mjpg"
-        else:
-            stream_path = cam.get("streamPath") or (
-                f"/api/cameras/{camera_id}/stream.mjpg" if cam.get("type") == "okam" else "/stream.mjpg"
-            )
+        stream_path = self._resolve_camera_upstream_path(cam, canonical_cid, "streamPath", "stream.mjpg", "/stream.mjpg")
 
         sock = None
+        headers_sent = False
         try:
             sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             sock.settimeout(5.0)
@@ -609,8 +642,24 @@ class CamHubHandler(SimpleHTTPRequestHandler):
                     break
                 header_data += chunk
 
+            if not header_data:
+                self.send_json(502, {"error": f"Empty response from stream upstream on port {port}"})
+                return
+
             header_part, _, body_init = header_data.partition(b"\r\n\r\n")
             header_lines = header_part.decode("utf-8", errors="replace").split("\r\n")
+
+            upstream_status = 200
+            if header_lines and header_lines[0].startswith("HTTP/"):
+                parts = header_lines[0].split(" ", 2)
+                if len(parts) >= 2 and parts[1].isdigit():
+                    upstream_status = int(parts[1])
+            if upstream_status >= 400:
+                self.send_json(
+                    upstream_status if upstream_status in (404, 502, 503) else 502,
+                    {"error": f"Upstream stream returned HTTP {upstream_status}"},
+                )
+                return
 
             content_type = "multipart/x-mixed-replace; boundary=frame"
             is_chunked = False
@@ -631,6 +680,7 @@ class CamHubHandler(SimpleHTTPRequestHandler):
             self.send_header("Connection", "close")
             self.send_cors_headers()
             self.end_headers()
+            headers_sent = True
 
             if is_chunked:
                 stream_buf = body_init
@@ -678,8 +728,9 @@ class CamHubHandler(SimpleHTTPRequestHandler):
                     self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError):
             pass
-        except Exception:
-            pass
+        except Exception as e:
+            if not headers_sent:
+                self.send_json(502, {"error": f"Failed to stream from port {port}: {e}"})
         finally:
             if sock:
                 try:
@@ -689,22 +740,18 @@ class CamHubHandler(SimpleHTTPRequestHandler):
 
     def proxy_snapshot(self, camera_id):
         cfg = self.rt.config_provider()
-        cam = next((c for c in cfg.get("cameras", []) if c.get("id") == camera_id or camera_id in c.get("aliases", [])), None)
+        cam = resolve_camera(cfg.get("cameras", []), camera_id)
         if not cam:
             self.send_json(404, {"error": f"Camera '{camera_id}' not found"})
             return
 
+        canonical_cid = cam.get("id") or camera_id
         port = cam.get("port")
         if not port or not is_port_open(port):
-            self.send_json(503, {"error": f"Camera '{camera_id}' decoder service is offline on port {port}"})
+            self.send_json(503, {"error": f"Camera '{canonical_cid}' decoder service is offline on port {port}"})
             return
 
-        if camera_id in ("okam_1", "okam_2", "okam_3") or camera_id.startswith("okam_"):
-            snap_path = f"/api/cameras/{camera_id}/snapshot"
-        else:
-            snap_path = cam.get("snapshotPath") or (
-                f"/api/cameras/{camera_id}/snapshot" if cam.get("type") == "okam" else "/snapshot"
-            )
+        snap_path = self._resolve_camera_upstream_path(cam, canonical_cid, "snapshotPath", "snapshot", "/snapshot")
 
         try:
             req = Request(f"http://127.0.0.1:{port}{snap_path}")
@@ -720,30 +767,29 @@ class CamHubHandler(SimpleHTTPRequestHandler):
             self.send_cors_headers()
             self.end_headers()
             self.wfile.write(data)
+        except HTTPError as e:
+            code = e.code if e.code in (404, 502, 503) else 502
+            self.send_json(code, {"error": f"Upstream snapshot returned HTTP {e.code} from port {port}"})
         except Exception as e:
             self.send_json(502, {"error": f"Failed to retrieve snapshot from port {port}: {e}"})
 
     def proxy_metrics(self, camera_id, qs):
         cfg = self.rt.config_provider()
-        cam = next((c for c in cfg.get("cameras", []) if c.get("id") == camera_id or camera_id in c.get("aliases", [])), None)
+        cam = resolve_camera(cfg.get("cameras", []), camera_id)
         if not cam:
             self.send_json(404, {"error": f"Camera '{camera_id}' not found"})
             return
 
+        canonical_cid = cam.get("id") or camera_id
         port = cam.get("port")
         if not port or not is_port_open(port):
-            self.send_json(503, {"error": f"Camera '{camera_id}' decoder service is offline on port {port}"})
+            self.send_json(503, {"error": f"Camera '{canonical_cid}' decoder service is offline on port {port}"})
             return
 
-        if camera_id in ("okam_1", "okam_2", "okam_3") or camera_id.startswith("okam_"):
-            metrics_path = f"/api/cameras/{camera_id}/metrics"
-        else:
-            metrics_path = cam.get("metricsPath") or (
-                f"/api/cameras/{camera_id}/metrics" if cam.get("type") == "okam" else "/api/metrics"
-            )
+        metrics_path = self._resolve_camera_upstream_path(cam, canonical_cid, "metricsPath", "metrics", "/api/metrics")
 
         client_fps = qs.get("clientFps", [None])[0]
-        query = f"?clientFps={client_fps}" if client_fps else ""
+        query = f"?clientFps={quote(str(client_fps), safe='')}" if client_fps is not None else ""
 
         try:
             req = Request(f"http://127.0.0.1:{port}{metrics_path}{query}")
@@ -759,6 +805,9 @@ class CamHubHandler(SimpleHTTPRequestHandler):
             self.send_cors_headers()
             self.end_headers()
             self.wfile.write(data)
+        except HTTPError as e:
+            code = e.code if e.code in (404, 502, 503) else 502
+            self.send_json(code, {"error": f"Upstream metrics returned HTTP {e.code} from port {port}"})
         except Exception as e:
             self.send_json(502, {"error": f"Failed to retrieve metrics from port {port}: {e}"})
 
@@ -826,6 +875,7 @@ class CamHubHandler(SimpleHTTPRequestHandler):
                     "proxyStreamUrl": f"/proxy/stream/{cid}",
                     "proxySnapshotUrl": f"/proxy/snapshot/{cid}",
                     "proxyMetricsUrl": f"/proxy/metrics/{cid}",
+                    "ptzSupported": rt.ptz_service._is_ptz_capable(cam, cid),
                     "uiStreamUrl": cam.get("uiStreamUrl"),
                     "aliases": cam.get("aliases", []),
                 })
@@ -1068,22 +1118,30 @@ class CamHubHandler(SimpleHTTPRequestHandler):
             evt_id = qs.get("id", [None])[0]
             raw_path = qs.get("path", [None])[0]
             full_path = None
+            storage_root = os.path.abspath(rt.motion_service.storage_dir)
             try:
                 if evt_id:
                     evt = rt.motion_service.get_event(evt_id)
                     if evt and evt.get("snapshotPath"):
-                        full_path = sanitize_path(
-                            rt.motion_service.storage_dir,
-                            os.path.join(rt.base_dir, evt["snapshotPath"]),
-                        )
+                        snap_val = evt["snapshotPath"]
+                        cand = snap_val if os.path.isabs(snap_val) else os.path.join(rt.base_dir, snap_val)
+                        full_path = sanitize_path(storage_root, cand)
                 elif raw_path:
-                    # Strictly confine raw path queries to events storage directory and image extensions!
-                    candidate = (
-                        os.path.join(rt.base_dir, raw_path)
-                        if raw_path.replace("\\", "/").lstrip("/").startswith("events/")
-                        else os.path.join(rt.motion_service.storage_dir, raw_path.lstrip("/\\"))
-                    )
-                    full_path = sanitize_path(rt.motion_service.storage_dir, candidate)
+                    # Strictly confine raw path queries to configured motion storage_dir
+                    if os.path.isabs(raw_path):
+                        full_path = sanitize_path(storage_root, raw_path)
+                    else:
+                        clean_rel = raw_path.replace("\\", "/").lstrip("/")
+                        try:
+                            rel_root = os.path.relpath(storage_root, rt.base_dir).replace("\\", "/").strip("/")
+                        except ValueError:
+                            rel_root = ""
+                        prefix = f"{rel_root}/" if rel_root and rel_root != "." else ""
+                        if prefix and clean_rel.startswith(prefix):
+                            cand = os.path.join(rt.base_dir, clean_rel)
+                        else:
+                            cand = os.path.join(storage_root, clean_rel)
+                        full_path = sanitize_path(storage_root, cand)
             except ValueError as ve:
                 self.send_json(403, {"error": str(ve)})
                 return
@@ -1096,21 +1154,39 @@ class CamHubHandler(SimpleHTTPRequestHandler):
                 self.send_json(404, {"error": "Snapshot image file not found on disk"})
                 return
 
+            ext = os.path.splitext(full_path)[1].lower()
+            mime = "image/png" if ext == ".png" else "image/jpeg"
+            rt.storage_manager.playback_locks.begin_transfer(full_path, lease_seconds=60.0)
+            f = None
+            headers_sent = False
             try:
-                ext = os.path.splitext(full_path)[1].lower()
-                mime = "image/png" if ext == ".png" else "image/jpeg"
+                f = open(full_path, "rb")
+                fstat = os.fstat(f.fileno())
+                headers_sent = True
                 self.send_response(200)
                 self.send_header("Content-Type", mime)
-                self.send_header("Content-Length", str(os.path.getsize(full_path)))
+                self.send_header("Content-Length", str(fstat.st_size))
                 self.send_header("Cache-Control", "private, max-age=86400")
                 self.send_cors_headers()
                 self.end_headers()
-                with open(full_path, "rb") as f:
+                try:
                     shutil.copyfileobj(f, self.wfile, length=65536)
-                return
-            except Exception as e:
-                self.send_json(403, {"error": str(e)})
-                return
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
+            except FileNotFoundError:
+                if not headers_sent:
+                    self.send_json(404, {"error": "Snapshot image file not found on disk"})
+            except OSError as e:
+                if not headers_sent:
+                    self.send_json(403, {"error": str(e)})
+            finally:
+                if f is not None:
+                    try:
+                        f.close()
+                    except OSError:
+                        pass
+                rt.storage_manager.playback_locks.end_transfer(full_path, grace_lease_seconds=0.0)
+            return
 
         # Diagnostics Endpoints (Admin-only enforced centrally)
         if url.path == "/api/diagnostics/summary":
@@ -1122,11 +1198,7 @@ class CamHubHandler(SimpleHTTPRequestHandler):
                 telemetry = rt.diagnostics_service.get_services_telemetry()
                 errors = rt.diagnostics_service.get_recent_errors()
                 bundles = rt.diagnostics_service.list_bundles()
-                overall = (
-                    "HEALTHY"
-                    if errors["totalErrorCount"] == 0
-                    else ("DEGRADED" if len(errors["offlineCameras"]) < 2 else "CRITICAL")
-                )
+                overall = CamHubDiagnosticsService.compute_overall_status(errors)
                 ai_provider = (
                     rt.motion_service.ai_detector.active_provider
                     if rt.motion_service.ai_detector
@@ -1175,18 +1247,32 @@ class CamHubHandler(SimpleHTTPRequestHandler):
                 self.send_json(404, {"error": "Diagnostic bundle not found on disk"})
                 return
             try:
+                f = open(full_path, "rb")
+            except FileNotFoundError:
+                self.send_json(404, {"error": "Diagnostic bundle not found on disk"})
+                return
+            except OSError as e:
+                self.send_json(403, {"error": str(e)})
+                return
+
+            try:
+                fstat = os.fstat(f.fileno())
                 self.send_response(200)
                 self.send_header("Content-Type", "application/zip")
                 self.send_header("Content-Disposition", f'attachment; filename="{clean_name}"')
-                self.send_header("Content-Length", str(os.path.getsize(full_path)))
+                self.send_header("Content-Length", str(fstat.st_size))
                 self.send_cors_headers()
                 self.end_headers()
-                with open(full_path, "rb") as f:
+                try:
                     shutil.copyfileobj(f, self.wfile, length=65536)
-                return
-            except Exception as e:
-                self.send_json(403, {"error": str(e)})
-                return
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
+            finally:
+                try:
+                    f.close()
+                except OSError:
+                    pass
+            return
 
         # Notification Center Endpoints
         if url.path == "/api/notifications":
@@ -1343,8 +1429,12 @@ class CamHubHandler(SimpleHTTPRequestHandler):
                 or qs.get("dir", [None])[0]
                 or qs.get("direction", [None])[0]
             )
-            speed = body_json.get("speed") or qs.get("speed", ["0.5"])[0]
-            duration = body_json.get("duration") or qs.get("duration", [None])[0]
+            speed = (
+                body_json["speed"]
+                if ("speed" in body_json and body_json["speed"] is not None)
+                else qs.get("speed", ["0.5"])[0]
+            )
+            duration = body_json.get("duration") if body_json.get("duration") is not None else qs.get("duration", [None])[0]
             mode = body_json.get("mode") or qs.get("mode", ["continuous"])[0]
             if not cid:
                 self.send_json(400, {"error": "Missing 'id' or 'cameraId' parameter"})
@@ -1372,7 +1462,11 @@ class CamHubHandler(SimpleHTTPRequestHandler):
 
         if url.path == "/api/ptz/zoom":
             action = body_json.get("action") or qs.get("action", [None])[0] or qs.get("dir", [None])[0]
-            speed = body_json.get("speed") or qs.get("speed", ["0.5"])[0]
+            speed = (
+                body_json["speed"]
+                if ("speed" in body_json and body_json["speed"] is not None)
+                else qs.get("speed", ["0.5"])[0]
+            )
             if not cid:
                 self.send_json(400, {"error": "Missing 'id' or 'cameraId' parameter"})
                 return
@@ -1388,13 +1482,21 @@ class CamHubHandler(SimpleHTTPRequestHandler):
 
         if url.path == "/api/ptz/preset":
             action = body_json.get("action") or qs.get("action", ["goto"])[0]
-            preset_id = body_json.get("preset") or body_json.get("presetId") or qs.get("preset", [None])[0]
+            preset_id = (
+                body_json["preset"]
+                if ("preset" in body_json and body_json["preset"] is not None)
+                else (
+                    body_json["presetId"]
+                    if ("presetId" in body_json and body_json["presetId"] is not None)
+                    else qs.get("preset", [None])[0]
+                )
+            )
             preset_name = body_json.get("name") or qs.get("name", [None])[0]
             if not cid:
                 self.send_json(400, {"error": "Missing 'id' or 'cameraId' parameter"})
                 return
-            if not preset_id:
-                self.send_json(400, {"error": "Missing 'preset' ID parameter (1-5)"})
+            if preset_id is None or str(preset_id).strip() == "":
+                self.send_json(400, {"error": "Missing 'preset' ID parameter (1-10)"})
                 return
             if action == "goto":
                 ok, msg = rt.ptz_service.preset_goto(cid, preset_id)
@@ -1438,9 +1540,9 @@ class CamHubHandler(SimpleHTTPRequestHandler):
                 return
 
             cfg = rt.config_provider()
-            cam = next((c for c in cfg.get("cameras", []) if c.get("id") == cid or cid in c.get("aliases", [])), None)
+            cam = resolve_camera(cfg.get("cameras", []), cid)
             if cam:
-                cid = cam.get("id")
+                cid = cam.get("id") or cid
                 port = cam.get("port")
                 if port and not is_port_open(port):
                     self.send_json(
@@ -1455,8 +1557,12 @@ class CamHubHandler(SimpleHTTPRequestHandler):
                     return
 
             mode = body_json.get("mode") or "manual"
-            dur_val = body_json.get("duration") or 0
-            dur = int(dur_val) if str(dur_val).isdigit() else 0
+            raw_dur = body_json.get("duration") if "duration" in body_json else qs.get("duration", [None])[0]
+            try:
+                dur = self._parse_finite_duration(raw_dur, 0, require_positive=False)
+            except ValueError as ve:
+                self.send_json(400, {"success": False, "status": "error", "error": str(ve)})
+                return
             ok, msg = rt.recording_manager.start_recording(cid, mode=mode, duration=dur)
             self.send_json(
                 200 if ok else 400,
@@ -1489,8 +1595,12 @@ class CamHubHandler(SimpleHTTPRequestHandler):
             if not cid:
                 self.send_json(400, {"error": "Missing 'cameraId' or 'id' parameter"})
                 return
-            dur_val = body_json.get("duration") or qs.get("duration", ["30"])[0]
-            dur = int(dur_val) if str(dur_val).isdigit() else 30
+            raw_dur = body_json.get("duration") if "duration" in body_json else qs.get("duration", [None])[0]
+            try:
+                dur = self._parse_finite_duration(raw_dur, 30, require_positive=True)
+            except ValueError as ve:
+                self.send_json(400, {"success": False, "status": "error", "error": str(ve)})
+                return
             ok, msg = rt.recording_manager.trigger_motion_recording(cid, duration=dur)
             self.send_json(
                 200 if ok else 400,
@@ -1587,22 +1697,17 @@ class CamHubHandler(SimpleHTTPRequestHandler):
                 self.send_json(400, {"error": "Missing 'id' or 'cameraId' parameter"})
                 return
             cfg = rt.config_provider()
-            cam = next((c for c in cfg.get("cameras", []) if c.get("id") == cid or cid in c.get("aliases", [])), None)
+            cam = resolve_camera(cfg.get("cameras", []), cid)
             if not cam:
                 self.send_json(404, {"error": f"Camera '{cid}' not found"})
                 return
-            cid = cam.get("id")
+            cid = cam.get("id") or cid
             port = cam.get("port")
             if not port or not is_port_open(port):
                 self.send_json(503, {"error": f"Camera decoder on port {port} is offline"})
                 return
 
-            if cid in ("okam_1", "okam_2", "okam_3") or str(cid).startswith("okam_"):
-                snap_path = f"/api/cameras/{cid}/snapshot"
-            else:
-                snap_path = cam.get("snapshotPath") or (
-                    f"/api/cameras/{cid}/snapshot" if cam.get("type") == "okam" else "/snapshot"
-                )
+            snap_path = self._resolve_camera_upstream_path(cam, cid, "snapshotPath", "snapshot", "/snapshot")
             try:
                 req = Request(f"http://127.0.0.1:{port}{snap_path}")
                 with urlopen(req, timeout=2.0) as resp:
@@ -1649,7 +1754,8 @@ class CamHubHandler(SimpleHTTPRequestHandler):
         # --- Diagnostics Generation (Admin-only enforced centrally) ---
         if url.path == "/api/diagnostics/generate":
             try:
-                bundle = rt.diagnostics_service.create_diagnostic_bundle()
+                bound_port = getattr(self.server, "server_address", ("127.0.0.1", 3000))[1]
+                bundle = rt.diagnostics_service.create_diagnostic_bundle(dashboard_port=bound_port)
                 bundle.setdefault("status", "ok" if bundle.get("success") else "error")
                 self.send_json(200, bundle)
             except Exception as e:
@@ -1702,7 +1808,10 @@ class CamHubHandler(SimpleHTTPRequestHandler):
 
         if url.path == "/api/notifications":
             notif_id = qs.get("id", [None])[0]
-            all_notifs = qs.get("all", ["false"])[0].lower() == "true" or notif_id is None
+            all_notifs = qs.get("all", ["false"])[0].lower() == "true"
+            if not notif_id and not all_notifs:
+                self.send_json(400, {"error": "Specify 'id' or explicit 'all=true' query parameter"})
+                return
             count = rt.notification_center.clear(notification_id=notif_id, all_notifications=all_notifs)
             self.send_json(200, {"success": True, "clearedCount": count, "stats": rt.notification_center.get_stats()})
             return

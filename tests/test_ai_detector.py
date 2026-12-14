@@ -268,5 +268,68 @@ class TestLocalAIObjectDetection(unittest.TestCase):
             svc.stop()
 
 
+class TestPhase8AIDetectorFixes(unittest.TestCase):
+    def test_empty_target_classes_list_roi_formats_and_zero_size(self):
+        det = LocalObjectDetector(provider="mock")
+        img = Image.new("RGB", (320, 240), (10, 20, 30))
+
+        self.assertEqual(det.detect(img, target_classes=[]), [])
+        self.assertTrue(len(det.detect(img, target_classes=None)) > 0)
+
+        # List ROI [x1, y1, x2, y2] matches right half ("car" at x=0.60, not "person" at x=0.25)
+        dets = det.detect(img, roi=[0.5, 0.0, 1.0, 1.0])
+        self.assertEqual([d["class"] for d in dets], ["car"])
+
+        zero_img = Image.new("RGB", (0, 0))
+        self.assertEqual(det.detect(zero_img), [])
+
+    def test_cpu_fallback_inspects_inputs_and_handles_empty_preds(self):
+        from unittest.mock import MagicMock
+
+        det = LocalObjectDetector(provider="mock")
+        mock_sess = MagicMock()
+        mock_inp = MagicMock()
+        mock_inp.name = "custom_input"
+        mock_inp.type = "tensor(float32)"
+        mock_inp.shape = [1, 3, 320, 320]
+        mock_sess.get_inputs.return_value = [mock_inp]
+        mock_sess.run.return_value = [np.zeros((1, 0, 85), dtype=np.float32)]
+
+        det._configure_input_from_session(mock_sess)
+        self.assertEqual(det.input_name, "custom_input")
+        self.assertEqual(det.input_dtype, np.float32)
+        self.assertEqual(det.input_shape, (1, 3, 320, 320))
+
+        det.is_mock = False
+        det.session = mock_sess
+        img = Image.new("RGB", (640, 480), (100, 100, 100))
+        self.assertEqual(det.detect(img), [])
+
+    def test_worker_stop_wakes_immediately_and_blocks_stale_callbacks(self):
+        import threading
+
+        det = LocalObjectDetector(provider="mock")
+        worker = AIObjectDetectorWorker(det, max_fps=0.1)  # 10s throttle sleep
+        first_done = threading.Event()
+        callbacks = []
+
+        def slow_detect(*args, **kwargs):
+            first_done.set()
+            time.sleep(0.08)
+            return [{"class": "person", "category": "person", "confidence": 0.9, "box": {"x": 0.1, "y": 0.1, "width": 0.2, "height": 0.2}}]
+
+        det.detect = slow_detect
+        worker.start()
+        worker.submit_frame(b"frame1", {"frame_id": "f1", "callback": lambda d, m: callbacks.append(m["frame_id"])})
+        self.assertTrue(first_done.wait(timeout=1.5))
+
+        t0 = time.monotonic()
+        worker.stop()
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 1.5)
+        self.assertEqual(worker.get_metrics()["queueDepth"], 0)
+        self.assertEqual(callbacks, [])
+
+
 if __name__ == "__main__":
     unittest.main()

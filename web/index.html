@@ -703,20 +703,20 @@
 </dialog>
 
 <dialog id="telegram-dialog" aria-labelledby="tg-dlg-title">
-  <h2 id="tg-dlg-title">Telegram Notification Bot</h2>
-  <p class="sub">Configure Telegram alerts for camera drops and storage warnings</p>
+  <h2 id="tg-dlg-title">Telegram Notification Bot Test</h2>
+  <p class="sub">Verify Telegram Bot delivery right now. These inputs are used for this live connection test only and are not saved to disk — configure <code>CAMHUB_TELEGRAM_BOT_TOKEN</code> / <code>CAMHUB_TELEGRAM_CHAT_ID</code> in <code>.env</code> and <code>config/services_config.json</code> for persistent alerts.</p>
   <form id="telegram-form">
     <div class="form-group">
-      <label for="tg-token">Bot Token</label>
-      <input type="password" id="tg-token" class="input-text" placeholder="123456789:ABCdefGhIJKlmNoPQRsTUVwxyZ" />
+      <label for="tg-token">Bot Token (Test Only)</label>
+      <input type="password" id="tg-token" class="input-text" autocomplete="off" placeholder="123456789:ABCdefGhIJKlmNoPQRsTUVwxyZ" />
     </div>
     <div class="form-group">
-      <label for="tg-chat">Chat ID</label>
-      <input type="text" id="tg-chat" class="input-text" placeholder="123456789" />
+      <label for="tg-chat">Chat ID (Test Only)</label>
+      <input type="text" id="tg-chat" class="input-text" autocomplete="off" placeholder="123456789" />
     </div>
     <div class="acts">
-      <button class="btn" type="button" id="tg-cancel">Cancel</button>
-      <button class="btn primary" type="button" id="tg-test">Test Connection</button>
+      <button class="btn" type="button" id="tg-cancel">Close</button>
+      <button class="btn primary" type="button" id="tg-test">Send Test Message</button>
     </div>
   </form>
 </dialog>

@@ -8,12 +8,13 @@ import os
 import sys
 import time
 import json
+import math
 import socket
 import hashlib
 import threading
 from urllib.parse import urlparse
 from urllib.request import Request, urlopen
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, wait as wait_futures
 from enum import Enum
 import re
 
@@ -36,19 +37,11 @@ DEFAULT_THRESHOLDS = {
     "consecutiveFailuresForOffline": 2
 }
 
+from core.credential_redaction import redact_text
+
 def sanitize_sensitive_data(text: str) -> str:
     """Mask credentials, tokens, and passwords from text, CLI flags, and URLs."""
-    if not text:
-        return ""
-    # Mask URL credentials: http://user:pass@host -> http://user:***@host
-    text = re.sub(r'://([^:]+):([^@]+)@', r'://\1:***@', text)
-    # Mask CLI arguments: --password Secret123 -> --password ***
-    text = re.sub(r'(--password\s+)[^\s]+', r'\1***', text, flags=re.IGNORECASE)
-    # Mask query string secrets: ?botToken=xyz&... -> ?botToken=***&...
-    text = re.sub(r'([?&](?:botToken|token|password|secret|bootstrapToken)=)[^&\s]+', r'\1***', text, flags=re.IGNORECASE)
-    # Mask Telegram bot tokens
-    text = re.sub(r'\b\d{8,11}:[A-Za-z0-9_-]{20,50}\b', '[BOT_TOKEN_REDACTED]', text)
-    return text
+    return redact_text(text, cli_mask="***", query_mask="***")
 
 def is_port_listening(port: int, host: str = "127.0.0.1", timeout: float = 0.4) -> bool:
     """Non-blocking TCP socket check."""
@@ -85,6 +78,7 @@ class CameraHealthTracker:
         self.consecutive_successes = 0
         self.offline_alerted = False
         self.last_total_frames = -1
+        self.last_worker_generation = None
         self.last_frame_advance_time = now
         self.last_snapshot_hash = None
         self.snapshot_hash_streak_time = now
@@ -134,6 +128,43 @@ class CameraHealthTracker:
 
         self.reason = reason
 
+    @staticmethod
+    def _parse_finite_float(val, default=None):
+        if val is None or isinstance(val, bool):
+            return default
+        try:
+            num = float(val)
+            return num if math.isfinite(num) else default
+        except (ValueError, TypeError):
+            return default
+
+    @staticmethod
+    def _parse_nonneg_int(val, default=None):
+        if val is None or isinstance(val, bool):
+            return default
+        if isinstance(val, float) and not math.isfinite(val):
+            return default
+        try:
+            num = int(val)
+            return num if num >= 0 else default
+        except (ValueError, TypeError, OverflowError):
+            return default
+
+    @classmethod
+    def extract_source_fps(cls, metrics_data: dict, default=None):
+        if not isinstance(metrics_data, dict):
+            return default
+        stages = metrics_data.get("stages")
+        if isinstance(stages, dict) and "sourceFps" in stages:
+            nested = cls._parse_finite_float(stages.get("sourceFps"))
+            if nested is not None and nested >= 0.0:
+                return nested
+        if "sourceFps" in metrics_data:
+            top = cls._parse_finite_float(metrics_data.get("sourceFps"))
+            if top is not None and top >= 0.0:
+                return top
+        return default
+
     def evaluate(self, metrics_data: dict, snapshot_bytes: bytes, port_open: bool, now: float = None):
         if now is None:
             now = time.time()
@@ -172,15 +203,16 @@ class CameraHealthTracker:
                 )
             return
 
-        # 2. Port is open, check metrics response
-        if metrics_data is None:
+        # 2. Port is open, validate and normalize metrics response
+        if not isinstance(metrics_data, dict):
             self.consecutive_failures += 1
             self.consecutive_successes = 0
             self.latest_checks["metricsResponding"] = False
             self.latest_checks["feedAlive"] = False
             self.latest_checks["fpsAdequate"] = False
+            self.latest_checks["streamFrozen"] = False
 
-            # Port is open, but HTTP metrics endpoint is not responding = Zombie / Hung process
+            # Port is open, but HTTP metrics endpoint is not responding / malformed = Zombie / Hung process
             self._transition_to(
                 CameraHealthState.DEGRADED,
                 f"Port {self.port} is open, but HTTP endpoint timed out. Adapter is hanging or deadlocked.",
@@ -188,30 +220,70 @@ class CameraHealthTracker:
             )
             return
 
+        stages = metrics_data.get("stages") if isinstance(metrics_data.get("stages"), dict) else {}
+        latency_info = metrics_data.get("latency") if isinstance(metrics_data.get("latency"), dict) else {}
+        health_info = metrics_data.get("health") if isinstance(metrics_data.get("health"), dict) else {}
+
+        parsed_fps = self.extract_source_fps(metrics_data)
+        if parsed_fps is None and not stages and "totalSourceFrames" not in metrics_data:
+            # Completely unrecognized / malformed metrics payload
+            self.consecutive_failures += 1
+            self.consecutive_successes = 0
+            self.latest_checks["metricsResponding"] = False
+            self.latest_checks["feedAlive"] = False
+            self.latest_checks["fpsAdequate"] = False
+            self.latest_checks["streamFrozen"] = False
+            self._transition_to(
+                CameraHealthState.DEGRADED,
+                f"Port {self.port} returned malformed metrics telemetry.",
+                now
+            )
+            return
+
         self.latest_checks["metricsResponding"] = True
         self.consecutive_failures = 0
 
-        # Extract telemetry
-        stages = metrics_data.get("stages", {})
-        latency_info = metrics_data.get("latency", {})
-        health_info = metrics_data.get("health", {})
+        src_fps = parsed_fps if parsed_fps is not None else 0.0
+        target_fps = self._parse_finite_float(stages.get("cameraDeclaredFps"), 15.0)
+        lat_ms = self._parse_finite_float(
+            latency_info.get("decodeLatencyMs"),
+            self._parse_finite_float(metrics_data.get("xcodeLatencyMs"), 0.0),
+        )
+        raw_total = metrics_data.get("totalSourceFrames") if "totalSourceFrames" in metrics_data else None
+        parsed_total = self._parse_nonneg_int(raw_total)
+        has_total_frames = parsed_total is not None
+        total_frames = parsed_total if has_total_frames else 0
+        q_depth = self._parse_nonneg_int(health_info.get("queueDepth"), 0)
+        reconnects = self._parse_nonneg_int(health_info.get("reconnectCount"), 0)
+        dec_errors = self._parse_nonneg_int(health_info.get("decodingErrors"), 0)
+        worker_gen = metrics_data.get("workerGeneration")
 
-        src_fps = float(stages.get("sourceFps") or metrics_data.get("sourceFps") or 0.0)
-        target_fps = float(stages.get("cameraDeclaredFps") or 15.0)
-        lat_ms = float(latency_info.get("decodeLatencyMs") or metrics_data.get("xcodeLatencyMs") or 0.0)
-        total_frames = int(metrics_data.get("totalSourceFrames") or 0)
-        q_depth = int(health_info.get("queueDepth") or 0)
-        reconnects = int(health_info.get("reconnectCount") or 0)
-        dec_errors = int(health_info.get("decodingErrors") or 0)
+        # Track frame advance (Zombie Video & Restart Detection)
+        if has_total_frames:
+            gen_changed = (
+                worker_gen is not None
+                and self.last_worker_generation is not None
+                and worker_gen != self.last_worker_generation
+            )
+            if gen_changed:
+                self.last_frame_advance_time = now
+            elif self.last_total_frames == -1:
+                if total_frames > 0:
+                    self.last_frame_advance_time = now
+            elif total_frames > self.last_total_frames:
+                self.last_frame_advance_time = now
+            elif 0 < total_frames < self.last_total_frames:
+                # Positive frame counter restarted from a lower value (decoder restarted)
+                self.last_frame_advance_time = now
 
-        # Track frame advance (Zombie Video Detection)
-        if total_frames > self.last_total_frames and self.last_total_frames != -1:
-            self.last_frame_advance_time = now
-        elif self.last_total_frames == -1 and total_frames > 0:
-            self.last_frame_advance_time = now
+            self.last_total_frames = total_frames
+            if worker_gen is not None:
+                self.last_worker_generation = worker_gen
+        else:
+            if src_fps > 0.0:
+                self.last_frame_advance_time = now
 
         frame_age = max(0.0, now - self.last_frame_advance_time)
-        self.last_total_frames = total_frames
 
         # Track frame frozen / identical snapshot hash
         is_frozen = False
@@ -229,7 +301,7 @@ class CameraHealthTracker:
             is_frozen = True
 
         self.latest_checks["streamFrozen"] = is_frozen
-        feed_alive = frame_age < freshness_timeout and (total_frames > 0 or src_fps > 0)
+        feed_alive = frame_age < freshness_timeout and (total_frames > 0 or src_fps > 0.0)
         self.latest_checks["feedAlive"] = feed_alive
         fps_adequate = src_fps >= min_fps_healthy
         self.latest_checks["fpsAdequate"] = fps_adequate
@@ -251,13 +323,31 @@ class CameraHealthTracker:
             "queueDepth": q_depth,
             "reconnectCount": reconnects,
             "decodeErrors": dec_errors,
-            "cpuUsagePercent": health_info.get("cpuUsagePercent", 0.0),
-            "memoryUsageMb": health_info.get("memoryUsageMb", 0.0),
-            "activeFfmpegCount": health_info.get("activeFfmpegCount", 0)
+            "cpuUsagePercent": self._parse_finite_float(health_info.get("cpuUsagePercent"), 0.0),
+            "memoryUsageMb": self._parse_finite_float(health_info.get("memoryUsageMb"), 0.0),
+            "activeFfmpegCount": self._parse_nonneg_int(health_info.get("activeFfmpegCount"), 0)
         }
 
         # 3. State Decision Logic
-        # Condition A: Stream is completely stalled / 0 frames for longer than offline threshold
+        # Condition A: Stream is completely stalled or sending zero frames beyond 3x freshness window
+        if has_total_frames and total_frames == 0 and src_fps == 0.0 and frame_age >= (freshness_timeout * 3):
+            self.consecutive_successes = 0
+            self._transition_to(
+                CameraHealthState.OFFLINE,
+                "Decoder is running, but the camera source is sending no frames.",
+                now
+            )
+            return
+
+        if (total_frames > 0 or not has_total_frames) and src_fps == 0.0 and frame_age > (freshness_timeout * 3):
+            self.consecutive_successes = 0
+            self._transition_to(
+                CameraHealthState.OFFLINE,
+                f"Stream stalled. Port {self.port} listening, but no frames received for {round(frame_age, 1)}s.",
+                now
+            )
+            return
+
         if total_frames > 0 and frame_age > (freshness_timeout * 3):
             self.consecutive_successes = 0
             self._transition_to(
@@ -377,12 +467,17 @@ class CameraHealthMonitor:
         self.lock = threading.Lock()
         self.running = False
         self.worker_thread = None
+        self._monitor_generation = 0
+        self._in_flight = {}
         self.executor = ThreadPoolExecutor(max_workers=6, thread_name_prefix="HealthCheckWorker")
 
     def start(self):
         with self.lock:
             if self.running:
                 return
+            self._monitor_generation += 1
+            if self.executor is None:
+                self.executor = ThreadPoolExecutor(max_workers=6, thread_name_prefix="HealthCheckWorker")
             self.running = True
             self.worker_thread = threading.Thread(target=self._run_loop, daemon=True, name="HealthMonitorLoop")
             self.worker_thread.start()
@@ -391,8 +486,12 @@ class CameraHealthMonitor:
     def stop(self):
         with self.lock:
             self.running = False
-        if self.executor:
-            self.executor.shutdown(wait=False)
+            self._monitor_generation += 1
+            self._in_flight.clear()
+            exec_ref = self.executor
+            self.executor = None
+        if exec_ref:
+            exec_ref.shutdown(wait=False)
 
     def _sync_cameras(self):
         cfg = self.config_provider()
@@ -434,14 +533,14 @@ class CameraHealthMonitor:
             for cid in to_remove:
                 del self.trackers[cid]
 
-    def _check_single_camera(self, tracker: CameraHealthTracker):
+    def _check_single_camera(self, tracker: CameraHealthTracker, check_gen: int = None):
         port = tracker.port
         timeout = tracker.thresholds.get("httpTimeoutSeconds", 1.5)
 
         # 1. Port Check
         port_open = is_port_listening(port, timeout=0.4)
         if not port_open:
-            self._evaluate_camera(tracker, None, None, False)
+            self._evaluate_camera(tracker, None, None, False, check_gen=check_gen)
             return
 
         # 2. HTTP Metrics fetch (non-blocking with timeout)
@@ -453,15 +552,17 @@ class CameraHealthMonitor:
             with urlopen(req, timeout=timeout) as resp:
                 if resp.status == 200:
                     body = resp.read()
-                    metrics_data = json.loads(body.decode("utf-8"))
-        except:
+                    parsed = json.loads(body.decode("utf-8"))
+                    if isinstance(parsed, dict):
+                        metrics_data = parsed
+        except Exception:
             metrics_data = None
 
-        # 3. Snapshot fetch (sample for frozen frame detection if metrics returned 0 fps or periodically)
+        # 3. Snapshot fetch (sample for frozen frame detection when fps < 3.0)
         snapshot_bytes = None
-        if metrics_data:
-            fps = float(metrics_data.get("sourceFps") or 0.0)
-            if fps < 3.0:
+        if isinstance(metrics_data, dict):
+            fps = CameraHealthTracker.extract_source_fps(metrics_data)
+            if fps is not None and fps < 3.0:
                 try:
                     snap_path = getattr(tracker, "snapshot_path", "/snapshot")
                     snap_url = f"http://127.0.0.1:{port}{snap_path}"
@@ -469,54 +570,67 @@ class CameraHealthMonitor:
                     with urlopen(s_req, timeout=1.0) as s_resp:
                         if s_resp.status == 200:
                             snapshot_bytes = s_resp.read()
-                except:
+                except Exception:
                     snapshot_bytes = None
 
-        self._evaluate_camera(tracker, metrics_data, snapshot_bytes, True)
+        self._evaluate_camera(tracker, metrics_data, snapshot_bytes, True, check_gen=check_gen)
 
-    def _evaluate_camera(self, tracker, metrics_data, snapshot_bytes, port_open):
+    def _evaluate_camera(self, tracker, metrics_data, snapshot_bytes, port_open, check_gen: int = None):
+        callback = None
+        cam_id = None
+        cam_name = None
+        reason = None
         with self.lock:
+            if check_gen is not None:
+                if not self.running or check_gen != self._monitor_generation:
+                    return
+                if self.trackers.get(tracker.camera_id) is not tracker:
+                    return
             tracker.evaluate(metrics_data, snapshot_bytes, port_open)
-            if tracker.latest_checks["feedAlive"] or snapshot_bytes:
+            if tracker.latest_checks["feedAlive"]:
                 tracker.offline_alerted = False
                 return
 
             reason = tracker.reason if tracker.state == CameraHealthState.OFFLINE else None
-            metrics = tracker.latest_metrics
-            if (
-                reason is None
-                and metrics_data is not None
-                and "totalSourceFrames" in metrics_data
-                and metrics["totalFrames"] == 0
-                and metrics["fps"] == 0
-                and metrics["frameAgeSeconds"] >= 3 * tracker.thresholds.get("frameFreshnessTimeoutSec", 4.5)
-            ):
-                reason = "Decoder is running, but the camera source is sending no frames."
-
             if self.on_offline is None or not reason or tracker.offline_alerted:
                 return
             tracker.offline_alerted = True
-        self.on_offline(tracker.camera_id, tracker.name, reason)
+            callback = self.on_offline
+            cam_id = tracker.camera_id
+            cam_name = tracker.name
+        if callback is not None:
+            callback(cam_id, cam_name, reason)
 
     def _run_loop(self):
         while self.running:
             try:
                 self._sync_cameras()
                 with self.lock:
+                    if not self.running or self.executor is None:
+                        break
+                    gen = self._monitor_generation
+                    exec_ref = self.executor
                     trackers_list = list(self.trackers.values())
-
-                if trackers_list:
-                    futures = [self.executor.submit(self._check_single_camera, t) for t in trackers_list]
-                    # Wait up to 3 seconds for all checks to finish
-                    for f in as_completed(futures, timeout=3.0):
-                        try:
-                            f.result()
-                        except:
-                            pass
+                    # Drop completed futures and submit at most one outstanding check per camera
+                    for cid in list(self._in_flight.keys()):
+                        if self._in_flight[cid].done() or cid not in self.trackers:
+                            self._in_flight.pop(cid, None)
+                    for t in trackers_list:
+                        if t.camera_id not in self._in_flight:
+                            self._in_flight[t.camera_id] = exec_ref.submit(self._check_single_camera, t, gen)
+                    active_futures = list(self._in_flight.values())
 
                 interval = self.global_thresholds.get("pollIntervalSeconds", 3.0)
+                if active_futures:
+                    done, _ = wait_futures(active_futures, timeout=min(3.0, float(interval)))
+                    for f in done:
+                        try:
+                            f.result()
+                        except Exception:
+                            pass
+
                 time.sleep(interval)
-            except Exception as e:
+            except Exception:
                 time.sleep(2.0)
 
     def get_camera_health(self, camera_id: str) -> dict:

@@ -36,6 +36,7 @@
       resolution: '1920×3240',
       aspectRatio: '16 / 27',
       aspectVal: 0.5926,
+      ptzSupported: true,
       queue: '0 / 0',
       decodeErrors: 0,
       lastFrame: '--',
@@ -66,6 +67,7 @@
       resolution: '1920×1080',
       aspectRatio: '16 / 9',
       aspectVal: 1.7778,
+      ptzSupported: true,
       queue: '0 / 0',
       decodeErrors: 0,
       lastFrame: '--',
@@ -96,6 +98,7 @@
       resolution: '1920×1080',
       aspectRatio: '16 / 9',
       aspectVal: 1.7778,
+      ptzSupported: false,
       queue: '0 / 0',
       decodeErrors: 0,
       lastFrame: '--',
@@ -126,6 +129,7 @@
       resolution: '1920×1080',
       aspectRatio: '16 / 9',
       aspectVal: 1.7778,
+      ptzSupported: true,
       queue: '0 / 0',
       decodeErrors: 0,
       lastFrame: '--',
@@ -156,6 +160,7 @@
       resolution: '448×256',
       aspectRatio: '7 / 4',
       aspectVal: 1.75,
+      ptzSupported: false,
       queue: '0 / 0',
       decodeErrors: 0,
       lastFrame: '--',
@@ -217,6 +222,12 @@
   let chartRange = '1m';
   let eventFilterCid = '';
   let notifFilterSev = '';
+  let eventsCache = [];
+  let dashEventsCache = [];
+  let dashEventsLoadedAt = 0;
+  let dashEventsInFlight = null;
+  let authEpoch = 0;
+  let dashEventsMutationGen = 0;
   let t0 = Date.now() - 4069e3;
 
   function escapeHtml(str) {
@@ -301,14 +312,52 @@
     $('#dlg').showModal();
   }
 
+  function isCameraPtzSupported(cam) {
+    if (!cam) return false;
+    if (typeof cam.ptzSupported === 'boolean') return cam.ptzSupported;
+    return cam.id === 'v380-1' || cam.id === 'v380-2' || cam.id === 'okam_2';
+  }
+
+  let activeKeyboardPtz = null;
+
+  function stopActiveKeyboardPtz(onlyIfMatch = null) {
+    if (!activeKeyboardPtz) return;
+    if (onlyIfMatch && activeKeyboardPtz.key !== onlyIfMatch) return;
+    const targetCid = activeKeyboardPtz.cid;
+    const startedMode = activeKeyboardPtz.mode || ptzMode;
+    activeKeyboardPtz = null;
+    $$('.ptz-btn').forEach((b) => b.classList.remove('active'));
+    if (startedMode === 'continuous' && isAuthenticated && currentUserRole === 'admin') {
+      sendPtzStop(targetCid);
+    }
+  }
+
   function applyServerRole(role, username, authenticated) {
-    isAuthenticated = !!authenticated;
-    authUsername = username || null;
+    const nextAuthed = !!authenticated;
+    const nextUser = username || null;
+    if (isAuthenticated !== nextAuthed || authUsername !== nextUser) {
+      authEpoch += 1;
+      dashEventsMutationGen += 1;
+    }
+    isAuthenticated = nextAuthed;
+    authUsername = nextUser;
     currentUserRole = authenticated && role === 'admin' ? 'admin' : 'viewer';
     document.body.dataset.role = currentUserRole;
-    if (currentUserRole !== 'admin' && ptzPanelOpen) {
-      ptzPanelOpen = false;
-      $('#ptz-panel')?.classList.add('hidden');
+    if (currentUserRole !== 'admin' || !isAuthenticated) {
+      stopActiveKeyboardPtz();
+      if (ptzPanelOpen) {
+        ptzPanelOpen = false;
+        $('#ptz-panel')?.classList.add('hidden');
+      }
+    }
+    if (!isAuthenticated) {
+      eventsCache = [];
+      dashEventsCache = [];
+      dashEventsLoadedAt = 0;
+      dashEventsInFlight = null;
+      const recentBox = $('#dash-recent-events');
+      if (recentBox) recentBox.innerHTML = '<div class="empty" style="padding:14px;"><p>Sign in to view events</p></div>';
+      if ($('#ev-count')) $('#ev-count').textContent = '0 recent';
     }
     const roleTxt = !isAuthenticated
       ? 'Sign in'
@@ -328,6 +377,7 @@
         if (local) {
           if (sc.name) local.n = sc.name;
           if (sc.ip) local.ip = sc.ip;
+          if (typeof sc.ptzSupported === 'boolean') local.ptzSupported = sc.ptzSupported;
           if (sc.uiStreamUrl && sanitizeStreamUrl(sc.uiStreamUrl)) {
             local.streamUrl = sanitizeStreamUrl(sc.uiStreamUrl, local.streamUrl);
           }
@@ -397,14 +447,15 @@
   const A = (c, a, t, x = '') => `<button class="btn ${x}" data-act="${escapeHtml(a)}" data-cid="${escapeHtml(c.id)}">${escapeHtml(t)}</button>`;
   const bar = (c, s) => `<div class="vbar"><span><i class="dot ${s[1]}"></i>${escapeHtml(c.n)}</span><em>${escapeHtml(s[2])}</em></div>`;
   const msg = (c, id) => {
-    const isOfflineDevice = c.id === 'v380-2';
+    const isOfflineDevice = c.s === 'offline' || (c.checks && c.checks.portListening === false);
     const safeMsgId = escapeHtml(id || `msg-${c.id}`);
     const safeIp = escapeHtml(c.ip || '');
+    const camShort = escapeHtml(String(c.n || c.id || 'Camera').split(',')[0].split('·')[0].trim());
     return `
       <div id="${safeMsgId}" class="msg-box" style="display:none;">
         <svg class="ico nosig" style="width:36px;height:36px;opacity:.55;margin-bottom:8px;"><use href="#i-cam"/></svg>
-        <b>${isOfflineDevice ? 'Kamera Garasi Offline' : `Menghubungkan ke ${escapeHtml(String(c.n || '').split(',')[0])}`}</b>
-        <p>${isOfflineDevice ? `Perangkat ${safeIp} tidak merespon di jaringan lokal. Pastikan kabel daya terpasang dan kamera terhubung ke WiFi.` : `Menunggu aliran frame dari ${safeIp}. Sambungan otomatis mencoba ulang setiap beberapa detik.`}</p>
+        <b>${isOfflineDevice ? `${camShort} Offline` : `Menghubungkan ke ${escapeHtml(String(c.n || '').split(',')[0])}`}</b>
+        <p>${isOfflineDevice ? `Perangkat ${safeIp} sedang offline atau port decoder tidak merespons. Periksa layanan dan konektivitas kamera.` : `Menunggu aliran frame dari ${safeIp}. Sambungan otomatis mencoba ulang setiap beberapa detik.`}</p>
         ${A(c, 'restart-cam', 'Sambungkan Ulang', 'sm adm')}
       </div>
     `;
@@ -494,6 +545,21 @@
     return img.isConnected && isAuthenticated && activeTabIndex === 0 && !img.closest('[hidden]');
   }
 
+  function buildCacheBustedStreamUrl(base, requestTime = Date.now()) {
+    if (!base || typeof base !== 'string') return '';
+    try {
+      const parsed = new URL(base, window.location.origin);
+      parsed.searchParams.set('_r', String(requestTime));
+      if (base.startsWith('/')) {
+        return `${parsed.pathname}${parsed.search}${parsed.hash}`;
+      }
+      return parsed.toString();
+    } catch (_) {
+      const sep = base.includes('?') ? '&' : '?';
+      return `${base}${sep}_r=${requestTime}`;
+    }
+  }
+
   function attachStreamImg(img, forceBust = false, requestTime = Date.now()) {
     if (!img || !isActiveStreamImg(img)) return;
     const base = img.dataset.streamSrc;
@@ -502,7 +568,7 @@
 
     detachStreamImg(img);
     if (img.naturalWidth <= 1) setStreamFrameVisible(img, false);
-    img.src = `${base.split('?')[0]}?_r=${requestTime}`;
+    img.src = buildCacheBustedStreamUrl(base, requestTime);
     img._streamLoadTimer = setTimeout(() => {
       img._streamLoadTimer = null;
       if (img.currentSrc !== img.src || img.naturalWidth <= 1) handleStreamFailure(img);
@@ -612,7 +678,7 @@
 
   const stats = (c) => `<div class="stats"><div><b>${c.fps.toFixed(1)} / 15</b><span>fps</span></div><div><b>${c.latencyMs} ms</b><span>latency</span></div><div><b class="ratio-val">${escapeHtml(c.aspect)}</b><span>ratio</span></div><div><b>${c.w}</b><span>web</span></div></div>`;
   const acts = (c, f) => {
-    const ptzBtn = (c.id === 'v380-1' || c.id === 'okam-3' || c.id.startsWith('okam')) ? `<button class="btn sm adm${ptzPanelOpen ? ' primary' : ''}" data-act="toggle-ptz" title="Toggle PTZ Controller"><svg class="ico"><use href="#i-ptz"/></svg><span>PTZ</span></button>` : '';
+    const ptzBtn = isCameraPtzSupported(c) ? `<button class="btn sm adm${ptzPanelOpen ? ' primary' : ''}" data-act="toggle-ptz" data-cid="${escapeHtml(c.id)}" title="Toggle PTZ Controller"><svg class="ico"><use href="#i-ptz"/></svg><span>PTZ</span></button>` : '';
     return `<div class="acts">${ptzBtn}${A(c, 'record', c.recording ? 'Stop' : 'Record', 'sm rec adm')}${A(c, 'restart-cam', 'Reload', 'sm adm')}${A(c, c.running ? 'stop-cam' : 'start-cam', c.running ? 'Stop' : 'Start', 'sm adm')}${A(c, 'config', 'Configure', 'sm adm')}${f}</div>`;
   };
 
@@ -692,8 +758,7 @@
   // --- PTZ Controller Operations & Rendering ---
   function renderPTZController(c) {
     const isCam1 = c.id === 'v380-1';
-    const isPTZCapable = isCam1 || c.id === 'okam-3' || c.id.startsWith('okam');
-    if (!isPTZCapable) return '';
+    if (!isCameraPtzSupported(c)) return '';
 
     const lens3Badge = isCam1 ? '<span class="res-tag" style="background:rgba(106,169,232,0.12);color:var(--good);border-color:rgba(106,169,232,0.25);">Lensa 3 · Motorized PTZ Base</span>' : '';
 
@@ -1012,6 +1077,7 @@
     const closeBtn = $('#btn-close-ptz');
     if (closeBtn) {
       closeBtn.onclick = () => {
+        stopActiveKeyboardPtz();
         ptzPanelOpen = false;
         ptzPanel.classList.add('hidden');
         const tBtn = $('#btn-toggle-ptz');
@@ -1166,22 +1232,30 @@
 
   function renderSplitOtherCard(c, i) {
     const s = ST[c.s] || ST.degraded;
-    const isHealthy = isAuthenticated && (c.s === 'healthy' || (c.checks && c.checks.feedAlive));
     const fillCls = fitMode === 'cover' ? ' fill' : '';
-    const isPTZCapable = c.id === 'v380-1' || c.id === 'okam-3' || c.id.startsWith('okam');
+    const isPTZCapable = isCameraPtzSupported(c);
     const locText = c.d && c.d.toLowerCase().includes('port') ? `${c.ip} · ${c.d}` : `${c.ip} · ${c.d} · Port ${c.p}`;
-    const safeStreamUrl = sanitizeStreamUrl(c.streamUrl, `/proxy/stream/${c.id}`);
+    const safeSnapUrl = sanitizeStreamUrl(c.snapshotUrl || `/proxy/snapshot/${c.id}`, `/proxy/snapshot/${c.id}`);
     const safeCid = escapeHtml(c.id);
+    const snapMarkup = isAuthenticated ? `
+          <img class="thumb-snap" data-cid="${safeCid}" data-snap-src="${escapeHtml(safeSnapUrl)}" loading="lazy" src="${escapeHtml(safeSnapUrl)}?t=${Date.now()}" alt="${escapeHtml(c.n)}"
+            style="position:absolute; inset:0; width:100%; height:100%; object-fit:cover;"
+            onerror="this.style.display='none'; if(this.nextElementSibling) this.nextElementSibling.style.display='flex';"
+            onload="this.style.display='block'; if(this.nextElementSibling) this.nextElementSibling.style.display='none';">
+          <div class="msg-box" style="display:none;">
+            <svg class="ico nosig" style="width:30px;height:30px;opacity:.5;"><use href="#i-cam"/></svg>
+            <b>${escapeHtml(c.n)}</b>
+          </div>` : `
+          <div class="msg-box" style="display:flex;">
+            <svg class="ico nosig" style="width:30px;height:30px;opacity:.5;"><use href="#i-cam"/></svg>
+            <b>Sign in to view snapshot</b>
+          </div>`;
 
     return `
       <article class="card cam split-other-card" id="card-${safeCid}">
         <div class="video${fillCls}" id="feed-${safeCid}" data-focus="${i}" style="--cam-aspect: 16 / 9; --cam-ratio: 1.7778; aspect-ratio: 16 / 9; width: 100%; cursor: pointer;" title="Klik untuk fokus ke ${escapeHtml(c.n)}">
           ${bar(c, s)}
-          <img class="mjpeg-stream" id="stream-img-split-${safeCid}" data-cid="${safeCid}" data-stream-src="${escapeHtml(safeStreamUrl)}" alt="${escapeHtml(c.n)}" 
-            onerror="window.handleStreamError && window.handleStreamError(this, '${safeCid}', 'msg-split-${safeCid}');" 
-            onload="window.handleStreamLoad && window.handleStreamLoad(this, '${safeCid}', 'msg-split-${safeCid}');" 
-            style="${isHealthy ? 'display:block;' : 'display:none;'}">
-          ${msg(c, `msg-split-${c.id}`)}
+          ${snapMarkup}
         </div>
         <div class="cmeta">
           <div class="mrow" style="margin-bottom:10px; gap:12px;">
@@ -1224,7 +1298,12 @@
     if (stage) {
       if (isSplit) {
         stage.classList.add('is-split');
-        const otherCams = cams.map((x, i) => ({ cam: x, idx: i })).filter(item => item.cam.id !== c.id);
+        const otherCams = cams.map((x, i) => ({ cam: x, idx: i })).filter((item) => {
+          if (isOkam) {
+            return !['okam_1', 'okam_2', 'okam_3', 'okam-3'].includes(item.cam.id);
+          }
+          return item.cam.id !== c.id;
+        });
 
         let splitHeaderHtml = '';
         let splitCardsHtml = '';
@@ -1300,6 +1379,15 @@
         } else {
           // O-Kam Pro Multi-Camera Three Screens Mode (3 Independent Streams)
           if (!ptzPanelOpen && currentUserRole === 'admin') ptzPanelOpen = true;
+          const o1 = cams.find((x) => x.id === 'okam_1') || { id: 'okam_1', n: 'O-Kam 1 · Panoramic Main', ip: c.ip, s: c.s, resolution: '1920×1080', streamUrl: '/proxy/stream/okam_1' };
+          const o2 = cams.find((x) => x.id === 'okam_2') || { id: 'okam_2', n: 'O-Kam 2 · PTZ Motorik', ip: c.ip, s: c.s, resolution: '1920×1080', streamUrl: '/proxy/stream/okam_2', ptzSupported: true };
+          const o3 = cams.find((x) => x.id === 'okam_3') || { id: 'okam_3', n: 'O-Kam 3 · Sub-Stream Sensor', ip: c.ip, s: c.s, resolution: '448×256', streamUrl: '/proxy/stream/okam_3' };
+          const s1 = ST[o1.s] || ST.degraded;
+          const s2 = ST[o2.s] || ST.degraded;
+          const s3 = ST[o3.s] || ST.degraded;
+          const u1 = sanitizeStreamUrl(o1.streamUrl, '/proxy/stream/okam_1');
+          const u2 = sanitizeStreamUrl(o2.streamUrl, '/proxy/stream/okam_2');
+          const u3 = sanitizeStreamUrl(o3.streamUrl, '/proxy/stream/okam_3');
           splitHeaderHtml = `
             <div class="lens-bar">
               <span class="lens-bar-label">Mode Tampilan O-Kam Pro (3 Kamera Independen):</span>
@@ -1317,22 +1405,22 @@
           splitCardsHtml = `
             <div class="okam-vertical-stack">
               <!-- O-Kam 1: Panoramic Main (10554/tcp/av0_0) -->
-              <div class="okam-screen-card">
+              <div class="okam-screen-card" data-split-cid="okam_1">
                 <div class="video${fillCls}" style="aspect-ratio:16/9;">
                   <div class="vbar">
-                    <span><i class="dot ${s[1]}"></i>O-Kam 1 · Panoramic Main (Sensor Tetap · Port 10554)</span>
-                    <em>Live · 1920×1080</em>
+                    <span><i class="dot ${s1[1]}"></i>${escapeHtml(o1.n)}</span>
+                    <em>${escapeHtml(s1[2])} · ${escapeHtml(o1.resolution || '1920×1080')}</em>
                   </div>
-                  <img class="mjpeg-stream" data-cid="okam_1" data-stream-src="/api/cameras/okam_1/stream.mjpg" alt="O-Kam 1 Panoramic" 
+                  <img class="mjpeg-stream" data-cid="okam_1" data-stream-src="${escapeHtml(u1)}" alt="${escapeHtml(o1.n)}"
                     onerror="window.handleStreamError && window.handleStreamError(this, 'okam_1', 'msg-okam-1');" 
                     onload="window.handleStreamLoad && window.handleStreamLoad(this, 'okam_1', 'msg-okam-1');">
-                  ${msg({id: 'okam_1', ip: c.ip, n: 'O-Kam 1 · Panoramic'}, 'msg-okam-1')}
+                  ${msg(o1, 'msg-okam-1')}
                 </div>
                 <div class="cmeta" style="padding:10px 14px 10px;">
                   <div class="mrow">
                     <div>
-                      <b style="font-size:14px;">O-Kam 1 · Panoramic Main (Sensor Tetap)</b>
-                      <div class="ip" style="font-size:12px;margin-top:2px;">RTSP Port 10554 (/tcp/av0_0) · 1920×1080 · 16:9 Widescreen</div>
+                      <b style="font-size:14px;">${escapeHtml(o1.n)}</b>
+                      <div class="ip" style="font-size:12px;margin-top:2px;">RTSP Port 10554 (/tcp/av0_0) · <span class="res-tag">${escapeHtml(o1.resolution || '1920×1080')}</span> · 16:9 Widescreen</div>
                     </div>
                     <button class="btn sm" data-okam-switch-lens="1" title="Fokus ke O-Kam 1">Fokus O-Kam 1</button>
                   </div>
@@ -1340,22 +1428,22 @@
               </div>
 
               <!-- O-Kam 2: PTZ Motorik (10555/tcp/av0_0) -->
-              <div class="okam-screen-card is-active-ptz">
+              <div class="okam-screen-card is-active-ptz" data-split-cid="okam_2">
                 <div class="video${fillCls}" style="aspect-ratio:16/9;">
                   <div class="vbar">
-                    <span><i class="dot good-t"></i>O-Kam 2 · PTZ Motorik (Area Teras &amp; Pintu · Port 10555)</span>
-                    <em>Live PTZ · 1920×1080</em>
+                    <span><i class="dot ${s2[1]}"></i>${escapeHtml(o2.n)}</span>
+                    <em>${escapeHtml(s2[2])} · ${escapeHtml(o2.resolution || '1920×1080')}</em>
                   </div>
-                  <img class="mjpeg-stream" data-cid="okam_2" data-stream-src="/api/cameras/okam_2/stream.mjpg" alt="O-Kam 2 PTZ" 
+                  <img class="mjpeg-stream" data-cid="okam_2" data-stream-src="${escapeHtml(u2)}" alt="${escapeHtml(o2.n)}"
                     onerror="window.handleStreamError && window.handleStreamError(this, 'okam_2', 'msg-okam-2');" 
                     onload="window.handleStreamLoad && window.handleStreamLoad(this, 'okam_2', 'msg-okam-2');">
-                  ${msg({id: 'okam_2', ip: c.ip, n: 'O-Kam 2 · PTZ Motorik'}, 'msg-okam-2')}
+                  ${msg(o2, 'msg-okam-2')}
                 </div>
                 <div class="cmeta" style="padding:12px 14px 10px;">
                   <div class="mrow">
                     <div>
-                      <b style="font-size:14px;" class="good-t">O-Kam 2 · Sensor Motorik PTZ (Teras, Pintu &amp; Parkir)</b>
-                      <div class="ip" style="font-size:12px;margin-top:2px;">RTSP Port 10555 (/tcp/av0_0) · 1920×1080 · Terhubung ke Kontroler PTZ</div>
+                      <b style="font-size:14px;" class="good-t">${escapeHtml(o2.n)}</b>
+                      <div class="ip" style="font-size:12px;margin-top:2px;">RTSP Port 10555 (/tcp/av0_0) · <span class="res-tag">${escapeHtml(o2.resolution || '1920×1080')}</span> · Terhubung ke Kontroler PTZ</div>
                     </div>
                     <div style="display:flex;gap:6px;">
                       <button class="btn sm primary adm" data-open-ptz="okam_2"><svg class="ico"><use href="#i-ptz"/></svg> <span>Kontrol PTZ</span></button>
@@ -1366,22 +1454,22 @@
               </div>
 
               <!-- O-Kam 3: Sub-Stream Sensor (10554/tcp/av0_1) -->
-              <div class="okam-screen-card">
+              <div class="okam-screen-card" data-split-cid="okam_3">
                 <div class="video${fillCls}" style="aspect-ratio:16/9;">
                   <div class="vbar">
-                    <span><i class="dot ${s[1]}"></i>O-Kam 3 · Sub-Stream Sensor (Wide Aux · Port 10554)</span>
-                    <em>Live · 448×256</em>
+                    <span><i class="dot ${s3[1]}"></i>${escapeHtml(o3.n)}</span>
+                    <em>${escapeHtml(s3[2])} · ${escapeHtml(o3.resolution || '448×256')}</em>
                   </div>
-                  <img class="mjpeg-stream" data-cid="okam_3" data-stream-src="/api/cameras/okam_3/stream.mjpg" alt="O-Kam 3 Sub-Stream" 
+                  <img class="mjpeg-stream" data-cid="okam_3" data-stream-src="${escapeHtml(u3)}" alt="${escapeHtml(o3.n)}"
                     onerror="window.handleStreamError && window.handleStreamError(this, 'okam_3', 'msg-okam-3');" 
                     onload="window.handleStreamLoad && window.handleStreamLoad(this, 'okam_3', 'msg-okam-3');">
-                  ${msg({id: 'okam_3', ip: c.ip, n: 'O-Kam 3 · Sub-Stream Sensor'}, 'msg-okam-3')}
+                  ${msg(o3, 'msg-okam-3')}
                 </div>
                 <div class="cmeta" style="padding:10px 14px 10px;">
                   <div class="mrow">
                     <div>
-                      <b style="font-size:14px;">O-Kam 3 · Sub-Stream Sensor (Wide Aux Low-Bandwidth)</b>
-                      <div class="ip" style="font-size:12px;margin-top:2px;">RTSP Port 10554 (/tcp/av0_1) · 448×256 · Independent Worker</div>
+                      <b style="font-size:14px;">${escapeHtml(o3.n)}</b>
+                      <div class="ip" style="font-size:12px;margin-top:2px;">RTSP Port 10554 (/tcp/av0_1) · <span class="res-tag">${escapeHtml(o3.resolution || '448×256')}</span> · Independent Worker</div>
                     </div>
                     <button class="btn sm" data-okam-switch-lens="3" title="Fokus ke O-Kam 3">Fokus O-Kam 3</button>
                   </div>
@@ -1391,18 +1479,19 @@
           `;
         }
 
+        const splitTargetCam = isOkam ? (cams.find((x) => x.id === 'okam_2') || c) : c;
         stage.innerHTML = `
           <div class="card cam">
             ${splitHeaderHtml}
             ${splitCardsHtml}
-            ${renderPTZController(c)}
+            ${renderPTZController(splitTargetCam)}
             <div class="cmeta" style="margin-top:14px;">
               <div class="mrow">
                 <div>
                   <b class="nm">${escapeHtml(c.n)} (3 Kamera Aktif Simultan)</b>
                   <div class="ip">${escapeHtml(c.ip)} · ${escapeHtml(c.d)} · Port ${escapeHtml(c.p)} <span class="res-tag">3 Stream Independen</span></div>
                 </div>
-                ${acts(c, '')}
+                ${acts(splitTargetCam, '')}
               </div>
               ${stats(c)}
               <div class="signal-checks">
@@ -1477,7 +1566,7 @@
                 <span class="ts"></span>
                 <span class="res-tag">${escapeHtml(stageRes)}</span>
                 <div class="zoom">
-                  ${(isCam1 || isOkam) ? `
+                  ${isCameraPtzSupported(c) ? `
                   <button class="btn ptz-toggle-btn adm${ptzPanelOpen ? ' active' : ''}" id="btn-toggle-ptz" title="Toggle PTZ Tactical Controller">
                     <svg class="ico"><use href="#i-ptz"/></svg><span>PTZ</span>
                   </button>
@@ -1582,6 +1671,21 @@
       }
     }
 
+    // Update split cards in Three Screens mode
+    $$('.okam-screen-card[data-split-cid]').forEach((cardEl) => {
+      const scid = cardEl.dataset.splitCid;
+      const cam = cams.find((item) => item.id === scid);
+      if (cam) {
+        const cs = ST[cam.s] || ST.degraded;
+        const vbar = cardEl.querySelector('.vbar');
+        if (vbar) {
+          vbar.innerHTML = `<span><i class="dot ${cs[1]}"></i>${escapeHtml(cam.n)}</span><em>${escapeHtml(cs[2])} · ${escapeHtml(cam.resolution || '1920×1080')}</em>`;
+        }
+        const resTag = cardEl.querySelector('.res-tag');
+        if (resTag && cam.resolution) resTag.textContent = cam.resolution;
+      }
+    });
+
     // Update grid cards ONLY when in Grid mode on Live View
     cams.forEach((cam) => {
       const cardEl = $(`#feed-${cam.id}`)?.closest('.card');
@@ -1637,32 +1741,18 @@
 
     path();
     drawFps();
-    if (isAuthenticated) updateDashEvents();
+    if (activeTabIndex === 1 && isAuthenticated) updateDashEvents();
   }
 
-  async function updateDashEvents() {
-    const recentBox = $('#dash-recent-events');
-    if (!recentBox || !isAuthenticated) return;
-
-    if (!eventsCache || eventsCache.length === 0) {
-      try {
-        const res = await fetch('/api/events?limit=6', { credentials: 'same-origin' });
-        if (res.ok) {
-          const data = await res.json();
-          eventsCache = data.events || [];
-        }
-      } catch (e) {}
-    }
-
-    if (eventsCache.length === 0) {
+  function renderDashRecentEvents(recentBox) {
+    if (!recentBox) return;
+    if (!dashEventsCache || dashEventsCache.length === 0) {
       recentBox.innerHTML = '<div class="empty" style="padding:14px;"><p>No recent events captured</p></div>';
       if ($('#ev-count')) $('#ev-count').textContent = '0 recent';
       return;
     }
-
-    if ($('#ev-count')) $('#ev-count').textContent = `${eventsCache.length} recent`;
-
-    recentBox.innerHTML = eventsCache.slice(0, 3).map((ev) => {
+    if ($('#ev-count')) $('#ev-count').textContent = `${dashEventsCache.length} recent`;
+    recentBox.innerHTML = dashEventsCache.slice(0, 3).map((ev) => {
       const cid = ev.cameraId || ev.camera_id || '';
       const camName = ev.cameraName || ev.camera_name || (cams.find((c) => c.id === cid)?.n) || cid || 'Camera';
       const isAi = !!(ev.primaryClass || (ev.detectedObjects && ev.detectedObjects.length > 0));
@@ -1679,6 +1769,38 @@
         </div>
       `;
     }).join('');
+  }
+
+  async function updateDashEvents(force = false) {
+    const recentBox = $('#dash-recent-events');
+    if (!recentBox || !isAuthenticated) return;
+
+    renderDashRecentEvents(recentBox);
+
+    const isStale = dashEventsLoadedAt === 0 || (Date.now() - dashEventsLoadedAt) >= 15000;
+    if (!force && !isStale) return;
+
+    if (!dashEventsInFlight) {
+      const reqAuthEpoch = authEpoch;
+      const reqMutGen = dashEventsMutationGen;
+      dashEventsInFlight = (async () => {
+        try {
+          const res = await fetch('/api/events?limit=6', { credentials: 'same-origin' });
+          if (res.ok) {
+            const data = await res.json();
+            if (isAuthenticated && reqAuthEpoch === authEpoch && reqMutGen === dashEventsMutationGen) {
+              dashEventsCache = data.events || [];
+              dashEventsLoadedAt = Date.now();
+            }
+          }
+        } catch (e) {
+        } finally {
+          dashEventsInFlight = null;
+        }
+      })();
+    }
+    await dashEventsInFlight;
+    if (isAuthenticated) renderDashRecentEvents($('#dash-recent-events'));
   }
 
   // --- AGENT 2: Pipeline Inspector ---
@@ -1928,8 +2050,9 @@
 
     move();
 
-    // Release MJPEG sockets immediately when leaving Live View
+    // Release MJPEG sockets & halt keyboard PTZ immediately when leaving Live View
     if (i !== 0) {
+      stopActiveKeyboardPtz();
       syncActiveStreams(false, null);
     }
 
@@ -1937,7 +2060,7 @@
       if ($('#stage')?.firstElementChild) syncActiveStreams();
       else live();
     }
-    if (i === 1) { dash(); setTimeout(drawFps, 100); }
+    if (i === 1) { dash(); if (isAuthenticated) updateDashEvents(true); setTimeout(drawFps, 100); }
     if (i === 2 && isAuthenticated) loadRecordings();
     if (i === 3 && isAuthenticated) loadEvents();
     if (i === 4 && isAuthenticated) loadStoragePage();
@@ -2310,7 +2433,6 @@
   }
 
   // --- AGENT 5 & 6: Events & Edge AI Object Detection ---
-  let eventsCache = [];
 
   function normalizeEventCid(ev) {
     const raw = ev.cameraId || ev.camera_id || '';
@@ -2566,6 +2688,9 @@
       if (res.status === 403) return toast(data.error || 'Admin access required.');
       if (res.ok) {
         eventsCache = eventsCache.filter((e) => e.id !== id);
+        dashEventsCache = dashEventsCache.filter((e) => e.id !== id);
+        dashEventsLoadedAt = 0;
+        dashEventsMutationGen += 1;
         updateEventCounters();
         renderEventsList();
         dash();
@@ -2590,6 +2715,9 @@
       if (res.status === 403) return toast(data.error || 'Admin access required.');
       if (res.ok) {
         eventsCache = [];
+        dashEventsCache = [];
+        dashEventsLoadedAt = 0;
+        dashEventsMutationGen += 1;
         updateEventCounters();
         renderEventsList();
         dash();
@@ -3027,7 +3155,7 @@
   async function clearAllNotifications() {
     if (!confirm('Clear all notification alerts?')) return;
     try {
-      const res = await fetch('/api/notifications', {
+      const res = await fetch('/api/notifications?all=true', {
         method: 'DELETE',
         credentials: 'same-origin'
       });
@@ -3089,6 +3217,7 @@
       if (res.status === 403) return toast(data.error || 'Admin access required.');
       if (res.ok && data.success) {
         toast('Telegram message sent successfully!');
+        if ($('#tg-token')) $('#tg-token').value = '';
         $('#telegram-dialog')?.close();
       } else {
         toast(`Telegram notice: ${data.message || data.error || 'Connection failed'}`);
@@ -3178,7 +3307,9 @@
         const avgLat = activeCams.length
           ? Math.round(activeCams.reduce((acc, c) => acc + (c.latencyMs || 0), 0) / activeCams.length)
           : 0;
-        const webSubs = isAuthenticated && activeTabIndex === 0 ? ($('#cams')?.hidden ? 1 : cams.length) : 0;
+        const webSubs = isAuthenticated && activeTabIndex === 0
+          ? Array.from($$('img.mjpeg-stream')).filter((img) => isActiveStreamImg(img) && !isBlankStreamSrc(img.getAttribute('src'))).length
+          : 0;
         const mbpsIn = (totalFps * 0.12).toFixed(1);
         const mbpsOut = (webSubs > 0 ? (totalFps * 0.12 * (webSubs / Math.max(1, cams.length))) : 0).toFixed(1);
         if ($('#tp-fps')) $('#tp-fps').textContent = `${totalFps.toFixed(1)} fps`;
@@ -3291,6 +3422,14 @@
       const cid = m.dataset.cid;
       const targetCam = cams.find((x) => x.id === cid) || cams[sel];
 
+      if (act === 'toggle-ptz') {
+        if (!isAuthenticated || currentUserRole !== 'admin') return;
+        const ptzCam = targetCam || cams[sel];
+        if (!isCameraPtzSupported(ptzCam)) return;
+        stopActiveKeyboardPtz();
+        ptzPanelOpen = !ptzPanelOpen;
+        return live();
+      }
       if (act === 'quick-search') return openQuickSearch();
       if (act === 'theme') return toggleTheme(e);
       if (act === 'add-cam') return openCameraConfigModal(targetCam);
@@ -3304,6 +3443,8 @@
     }
 
     if ((m = c('[data-focus]') || c('[data-prev]'))) {
+      stopActiveKeyboardPtz();
+      okamLensMode = 'single';
       sel = +(m.dataset.focus ?? m.dataset.prev);
       zoomLevel = 1.0;
       panX = 0;
@@ -3314,6 +3455,8 @@
     }
 
     if ((m = c('[data-thumb]'))) {
+      stopActiveKeyboardPtz();
+      okamLensMode = 'single';
       sel = +m.dataset.thumb;
       zoomLevel = 1.0;
       panX = 0;
@@ -3333,6 +3476,7 @@
       return live();
     }
     if ((m = c('[data-okam-focus-lens]')) || (m = c('[data-okam-switch-lens]'))) {
+      stopActiveKeyboardPtz();
       const target = m.dataset.okamFocusLens || m.dataset.okamSwitchLens;
       if (target === 'split') {
         okamLensMode = 'split';
@@ -3345,6 +3489,7 @@
       return live();
     }
     if ((m = c('[data-open-ptz]'))) {
+      stopActiveKeyboardPtz();
       const targetCid = m.dataset.openPtz;
       if (targetCid === 'okam-3' || targetCid?.startsWith('okam')) {
         okamLensMode = 'single';
@@ -3358,6 +3503,9 @@
       return live();
     }
     if (c('#btn-toggle-ptz') || (m = c('[data-act="toggle-ptz"]'))) {
+      if (!isAuthenticated || currentUserRole !== 'admin') return;
+      if (!isCameraPtzSupported(cams[sel])) return;
+      stopActiveKeyboardPtz();
       ptzPanelOpen = !ptzPanelOpen;
       return live();
     }
@@ -3457,7 +3605,10 @@
     if (c('#notif-clear-all')) return clearAllNotifications();
     if (c('#notif-simulate')) return simulateNotification();
     if (c('#btn-telegram-settings')) return $('#telegram-dialog')?.showModal();
-    if (c('#tg-cancel')) return $('#telegram-dialog')?.close();
+    if (c('#tg-cancel')) {
+      if ($('#tg-token')) $('#tg-token').value = '';
+      return $('#telegram-dialog')?.close();
+    }
     if (c('#tg-test')) return testTelegramBot();
 
     // Config dialog cancel
@@ -3700,6 +3851,8 @@
         icon: 'i-cam',
         badge: `Camera ${idx + 1}`,
         action: () => {
+          stopActiveKeyboardPtz();
+          okamLensMode = 'single';
           sel = idx;
           zoomLevel = 1.0;
           panX = 0;
@@ -3891,7 +4044,11 @@
     }
 
     const vLive = $('#v-live');
-    const isPtzActive = vLive && !vLive.hidden && ptzPanelOpen;
+    const c = cams[sel] || cams[0];
+    const activePtzTargetCam = (c && (c.id === 'okam-3' || c.id.startsWith('okam')) && okamLensMode === 'split')
+      ? (cams.find((x) => x.id === 'okam_2') || c)
+      : c;
+    const isPtzActive = isAuthenticated && currentUserRole === 'admin' && activeTabIndex === 0 && vLive && !vLive.hidden && ptzPanelOpen && isCameraPtzSupported(activePtzTargetCam);
     if (!isPtzActive && !e.ctrlKey && !e.metaKey && !e.altKey && e.key >= '1' && e.key <= '8') {
       const targetIdx = parseInt(e.key, 10) - 1;
       if (targetIdx >= 0 && targetIdx < tabs.length) {
@@ -3901,7 +4058,7 @@
       }
     }
 
-    if (!vLive || vLive.hidden) return;
+    if (activeTabIndex !== 0 || !vLive || vLive.hidden) return;
 
     // Fullscreen toggle
     if (e.key === 'f' || e.key === 'F') {
@@ -3910,21 +4067,19 @@
       return;
     }
 
-    const c = cams[sel] || cams[0];
-
     // Digital Zoom / PTZ Zoom
     if (e.key === '+' || e.key === '=') {
       e.preventDefault();
-      if ((c.id === 'v380-1' || c.id === 'okam-3' || c.id.startsWith('okam')) && ptzPanelOpen) {
-        sendPtzZoom(c.id, 'in', ptzSpeed);
+      if (isPtzActive) {
+        sendPtzZoom(activePtzTargetCam.id, 'in', ptzSpeed);
       } else {
         setZoom(zoomLevel + 0.25);
       }
       return;
     } else if (e.key === '-' || e.key === '_') {
       e.preventDefault();
-      if ((c.id === 'v380-1' || c.id === 'okam-3' || c.id.startsWith('okam')) && ptzPanelOpen) {
-        sendPtzZoom(c.id, 'out', ptzSpeed);
+      if (isPtzActive) {
+        sendPtzZoom(activePtzTargetCam.id, 'out', ptzSpeed);
       } else {
         setZoom(zoomLevel - 0.25);
       }
@@ -3935,7 +4090,7 @@
       return;
     }
 
-    if (c.id !== 'v380-1' && c.id !== 'okam-3' && !c.id.startsWith('okam')) return;
+    if (!isPtzActive) return;
 
     let dir = null;
     if (e.key === 'ArrowUp') dir = 'up';
@@ -3944,18 +4099,20 @@
     else if (e.key === 'ArrowRight') dir = 'right';
     else if (e.key === ' ') {
       e.preventDefault();
-      sendPtzStop(c.id);
+      stopActiveKeyboardPtz();
+      sendPtzStop(activePtzTargetCam.id);
       return;
     } else if (['1', '2', '3', '4', '5'].includes(e.key)) {
-      sendPtzPreset(c.id, 'goto', parseInt(e.key, 10));
+      sendPtzPreset(activePtzTargetCam.id, 'goto', parseInt(e.key, 10));
       return;
     }
 
-    if (dir && activePtzDir !== dir) {
+    if (dir && (!activeKeyboardPtz || activeKeyboardPtz.key !== e.key || activeKeyboardPtz.cid !== activePtzTargetCam.id)) {
       e.preventDefault();
       const btn = $(`[data-ptz-dir="${dir}"]`);
       if (btn) btn.classList.add('active');
-      sendPtzMove(c.id, dir, ptzSpeed, ptzMode === 'step' ? ptzStepMs : null, ptzMode);
+      activeKeyboardPtz = { key: e.key, cid: activePtzTargetCam.id, mode: ptzMode };
+      sendPtzMove(activePtzTargetCam.id, dir, ptzSpeed, ptzMode === 'step' ? ptzStepMs : null, ptzMode);
     }
   });
 
@@ -3972,20 +4129,20 @@
   });
 
   window.addEventListener('keyup', (e) => {
-    if (['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName)) return;
-    const vLive = $('#v-live');
-    if (!vLive || vLive.hidden) return;
-
-    const c = cams[sel] || cams[0];
-    if (c.id !== 'v380-1' && c.id !== 'okam-3' && !c.id.startsWith('okam')) return;
-
     if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.key)) {
-      e.preventDefault();
-      $$('.ptz-btn').forEach(b => b.classList.remove('active'));
-      if (ptzMode === 'continuous') {
-        sendPtzStop(c.id);
+      if (activeKeyboardPtz && activeKeyboardPtz.key === e.key) {
+        e.preventDefault();
+        stopActiveKeyboardPtz(e.key);
       }
     }
+  });
+
+  window.addEventListener('blur', () => {
+    stopActiveKeyboardPtz();
+  });
+
+  $('#telegram-dialog')?.addEventListener('close', () => {
+    if ($('#tg-token')) $('#tg-token').value = '';
   });
 
   // --- Initialization ---
@@ -4042,4 +4199,30 @@
   setInterval(() => {
     if (isAuthenticated) pollBackendHealth();
   }, 3000);
+
+  if (typeof window !== 'undefined' && typeof window.__CAMHUB_TEST_HOOK__ === 'function') {
+    window.__CAMHUB_TEST_HOOK__({
+      isCameraPtzSupported,
+      buildCacheBustedStreamUrl,
+      msg,
+      updateDashEvents,
+      pollBackendHealth,
+      clearAllNotifications,
+      go,
+      live,
+      applyServerRole,
+      getState: () => ({
+        isAuthenticated,
+        currentUserRole,
+        ptzPanelOpen,
+        okamLensMode,
+        sel,
+        activeTabIndex,
+        activeKeyboardPtz,
+        dashEventsCache,
+        dashEventsLoadedAt,
+        cams,
+      }),
+    });
+  }
 })();

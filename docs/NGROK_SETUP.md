@@ -47,18 +47,18 @@ Pilih salah satu cara di bawah ini:
 #### Cara A: Menggunakan Script Otomatis (Direkomendasikan)
 Cukup jalankan script PowerShell:
 ```powershell
-.\scripts\start_ngrok.ps1
+.\scripts\start_ngrok.ps1 -Port 3000
 ```
-Atau klik ganda file **`start_ngrok.bat`** di root direktori project. Script ini akan otomatis mendeteksi server CamHUB dan membuka tunnel port 3000.
+Atau klik ganda file **`start_ngrok.bat`** di root direktori project (mendukung penerusan argumen seperti `-Port 3000` dan `-Authtoken ...` tanpa menulis ulang konfigurasi permanen). Script ini memvalidasi port, mendeteksi atau menyalakan server CamHUB dengan *readiness poll*, lalu membuka tunnel HTTPS ke `http://127.0.0.1:3000`.
 
 #### Cara B: Menggunakan File Konfigurasi `ngrok.yml`
 ```powershell
-ngrok start --config "config\ngrok.yml" camhub
+ngrok start --all --config "$env:LOCALAPPDATA\ngrok\ngrok.yml" --config "config\ngrok.yml"
 ```
 
 #### Cara C: Perintah Manual Langsung
 ```powershell
-ngrok http 3000 --host-header="localhost:3000"
+ngrok http http://127.0.0.1:3000 --host-header=rewrite --inspect=false
 ```
 
 ---
@@ -89,7 +89,7 @@ Dengan opsi ini, setiap pengguna yang membuka link Ngrok wajib memasukkan userna
 ## 🛠️ File Terkait
 - [`scripts/start_ngrok.ps1`](file:///c:/DaffaP/Project%20df/CamHUB/scripts/start_ngrok.ps1) — Script launcher otomatis
 - [`scripts/start_ngrok.bat`](file:///c:/DaffaP/Project%20df/CamHUB/scripts/start_ngrok.bat) & [`start_ngrok.bat`](file:///c:/DaffaP/Project%20df/CamHUB/start_ngrok.bat) — Shortcut Windows batch file
-- [`config/ngrok.yml`](file:///c:/DaffaP/Project%20df/CamHUB/config/ngrok.yml) — File konfigurasi ngrok v2/v3
+- [`config/ngrok.yml`](file:///c:/DaffaP/Project%20df/CamHUB/config/ngrok.yml) — Konfigurasi tunnel ngrok v2/v3 (tanpa key `authtoken_from_env` yang tidak valid)
 - [`server.py`](file:///c:/DaffaP/Project%20df/CamHUB/server.py) — Endpoint reverse proxy `/proxy/stream/<id>`
 - [`web/app.js`](file:///c:/DaffaP/Project%20df/CamHUB/web/app.js) — Deteksi HTTPS/Ngrok otomatis
 

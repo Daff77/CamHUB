@@ -186,8 +186,175 @@ class TestCamHubPTZService(unittest.TestCase):
             self.assertIn("capabilities", status)
             self.assertTrue(status["capabilities"]["panTilt"])
             self.assertTrue(status["capabilities"]["presets"])
+            self.assertEqual(status["capabilities"]["maxPresets"], 10)
             self.assertIn("presets", status)
             self.assertEqual(len(status["presets"]), 5)
+
+
+class TestPhase9PTZFixes(unittest.TestCase):
+    def setUp(self):
+        self.test_dir = tempfile.mkdtemp(prefix="camhub_ptz_p9_")
+        self.presets_file = os.path.join(self.test_dir, "ptz_presets.json")
+        self.cfg = {
+            "cameras": [
+                {"id": "v380-1", "name": "Indoor", "port": 8080, "type": "v380"},
+                {"id": "okam_1", "name": "Fixed 1", "port": 8082, "type": "okam", "aliases": ["okam-3"]},
+                {
+                    "id": "okam_2",
+                    "name": "PTZ 2",
+                    "port": 8082,
+                    "type": "okam",
+                    "ptzSupported": True,
+                    "aliases": ["okam-2"],
+                    "onvifHost": "192.0.2.10",
+                    "onvifPort": 10080,
+                    "onvifUsername": "admin",
+                    "onvifPassword": "TestPtzPassword",
+                    "onvifProfileToken": "PROFILE_000",
+                },
+                {"id": "okam_3", "name": "Fixed 3", "port": 8082, "type": "okam"},
+            ]
+        }
+        self.svc = CamHubPTZService(config_loader=lambda: self.cfg, presets_file=self.presets_file)
+
+    def tearDown(self):
+        with self.svc.lock:
+            for t in self.svc.stop_timers.values():
+                t.cancel()
+            self.svc.stop_timers.clear()
+        shutil.rmtree(self.test_dir, ignore_errors=True)
+
+    def test_fixed_lenses_unsupported_and_okam2_direct_onvif_wsse(self):
+        with patch.object(self.svc, "_is_port_listening", return_value=False), \
+             patch.object(self.svc, "_probe_tcp", return_value=False):
+            self.assertFalse(self.svc.get_status("okam_1")["supported"])
+            self.assertFalse(self.svc.get_status("okam_3")["supported"])
+            self.assertEqual(self.svc.get_status("okam_1")["capabilities"]["maxPresets"], 0)
+            ok_move, msg_move = self.svc.move("okam_1", "left")
+            self.assertFalse(ok_move)
+
+        st2 = self.svc.get_status("okam_2")
+        self.assertTrue(st2["supported"])
+        self.assertEqual(st2["capabilities"]["maxPresets"], 10)
+
+        # Direct ONVIF works when port 8082 is down & emits WS-Security UsernameToken digest
+        with patch.object(self.svc, "_is_port_listening", return_value=False), \
+             patch("core.ptz_service.urlopen") as urlopen_mock:
+            resp = urlopen_mock.return_value.__enter__.return_value
+            resp.status = 200
+            resp.read.return_value = b"<s:Envelope/>"
+            ok, _ = self.svc.move("okam-2", "right", speed=0.6)
+            self.assertTrue(ok)
+            req = urlopen_mock.call_args.args[0]
+            self.assertIn(b"wsse:UsernameToken", req.data)
+            self.assertIn(b"wsse:Password Type=", req.data)
+            self.assertIn(b"wsse:Nonce", req.data)
+            self.assertIn(b"wsu:Created", req.data)
+            # Stored canonically under okam_2 even though alias okam-2 was passed
+            self.assertIn("okam_2", self.svc.motion_state)
+            self.assertNotIn("okam-2", self.svc.motion_state)
+
+    def test_soap_fault_fails_goto_and_blocks_set_preset_commit(self):
+        fault_xml = b'<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"><s:Body><s:Fault><s:Reason><s:Text>No space</s:Text></s:Reason></s:Fault></s:Body></s:Envelope>'
+        with patch.object(self.svc, "_is_port_listening", return_value=True), \
+             patch("core.ptz_service.urlopen") as urlopen_mock:
+            resp = urlopen_mock.return_value.__enter__.return_value
+            resp.status = 200
+            resp.read.return_value = fault_xml
+
+            ok_set, msg_set = self.svc.preset_set("v380-1", 4, name="Should Not Commit")
+            self.assertFalse(ok_set)
+            self.assertIn("SOAP fault", msg_set)
+            p4 = next(p for p in self.svc.get_presets("v380-1") if p["id"] == 4)
+            self.assertFalse(p4["configured"])
+
+            ok_goto, msg_goto = self.svc.preset_goto("v380-1", 1)
+            self.assertFalse(ok_goto)
+            self.assertIn("SOAP fault", msg_goto)
+
+    def test_get_status_not_blocked_by_slow_network_io(self):
+        import threading
+
+        entered_io = threading.Event()
+        release_io = threading.Event()
+
+        def slow_http(port, path, timeout=1.5):
+            entered_io.set()
+            release_io.wait(timeout=2.0)
+            return True, "OK"
+
+        with patch.object(self.svc, "_is_port_listening", return_value=True), \
+             patch.object(self.svc, "_send_http_command", side_effect=slow_http):
+            t = threading.Thread(target=self.svc.move, args=("v380-1", "left"))
+            t.start()
+            self.assertTrue(entered_io.wait(timeout=1.5))
+
+            t0 = time.monotonic()
+            status = self.svc.get_status("v380-1")
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 0.5)
+            self.assertEqual(status["cameraId"], "v380-1")
+
+            release_io.set()
+            t.join(timeout=2.0)
+
+    def test_digest_retry_omits_wsse_preset_token_persists_alias_merge_and_stale_timer(self):
+        from urllib.error import HTTPError
+        from io import BytesIO
+
+        # 1. Alias merge keeps alias-only slots while canonical slots win collisions
+        with open(self.presets_file, "w", encoding="utf-8") as f:
+            json.dump({
+                "okam-3": [
+                    {"id": 1, "name": "Alias Slot 1", "configured": True, "token": "T1"},
+                    {"id": 2, "name": "Alias Only 2", "configured": True, "token": "T2"},
+                ],
+                "okam_1": [
+                    {"id": 1, "name": "Canonical Slot 1", "configured": True, "token": "C1"},
+                ],
+            }, f)
+        svc_merged = CamHubPTZService(config_loader=lambda: self.cfg, presets_file=self.presets_file)
+        p_okam1 = {p["id"]: p for p in svc_merged.get_presets("okam_1")}
+        self.assertEqual(p_okam1[1]["name"], "Canonical Slot 1")
+        self.assertEqual(p_okam1[2]["name"], "Alias Only 2")
+
+        # 2. HTTP Digest retry strips WS-Security header & SetPreset persists returned PresetToken
+        set_resp_xml = (
+            b'<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:tptz="http://www.onvif.org/ver20/ptz/wsdl">'
+            b'<s:Body><tptz:SetPresetResponse><tptz:PresetToken>CAM_TOK_9</tptz:PresetToken></tptz:SetPresetResponse></s:Body>'
+            b'</s:Envelope>'
+        )
+        err_401 = HTTPError(
+            "http://192.168.1.51:80/onvif/ptz_services",
+            401,
+            "Unauthorized",
+            {"WWW-Authenticate": 'Digest realm="onvif", nonce="abc"'},
+            BytesIO(b""),
+        )
+        with patch.object(self.svc, "_is_port_listening", return_value=False), \
+             patch("core.ptz_service.urlopen", side_effect=err_401), \
+             patch("core.ptz_service.build_opener") as opener_mock:
+            resp2 = opener_mock.return_value.open.return_value.__enter__.return_value
+            resp2.status = 200
+            resp2.read.return_value = set_resp_xml
+            ok_set, _ = self.svc.preset_set("okam_2", 4, name="Gate")
+            self.assertTrue(ok_set)
+            req2 = opener_mock.return_value.open.call_args.args[0]
+            self.assertNotIn(b"wsse:UsernameToken", req2.data)
+            p4 = next(p for p in self.svc.get_presets("okam_2") if p["id"] == 4)
+            self.assertEqual(p4["token"], "CAM_TOK_9")
+
+        # 3. Stale auto-stop timer generation cannot stop a newer move
+        with patch.object(self.svc, "_is_port_listening", return_value=False), \
+             patch("core.ptz_service.urlopen") as urlopen_mock:
+            resp = urlopen_mock.return_value.__enter__.return_value
+            resp.status = 200
+            resp.read.return_value = b"<s:Envelope/>"
+            ok_mv, _ = self.svc.move("okam_2", "left", speed=0.5)
+            self.assertTrue(ok_mv)
+            stale_gen = self.svc._op_generations["okam_2"] - 1
+            self.svc._auto_stop_callback("okam_2", expected_gen=stale_gen)
+            self.assertTrue(self.svc.get_status("okam_2")["isMoving"])
 
 
 if __name__ == "__main__":

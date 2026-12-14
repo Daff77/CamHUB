@@ -4,21 +4,28 @@ Tests multi-camera configuration, independent workers, separate buffers,
 API endpoints (/api/cameras, /api/cameras/{id}/...), and backward compatibility.
 """
 
-import unittest
-import time
+import io
 import json
+import os
+import shutil
+import tempfile
 import threading
-from urllib.request import Request, urlopen
+import time
+import unittest
+from unittest.mock import MagicMock, patch
 from urllib.error import HTTPError
+from urllib.request import Request, urlopen
 
 from core.okam_adapter import (
     CameraStreamWorker,
+    HttpHandler,
+    MAX_FRAME_BYTES,
     MultiCameraManager,
     ThreadedServer,
-    HttpHandler,
-    sanitize_rtsp_url,
+    create_manager_from_config,
     extract_jpeg_dimensions,
-    create_manager_from_config
+    resolve_adapter_config_path,
+    sanitize_rtsp_url,
 )
 
 
@@ -341,6 +348,222 @@ class TestOkamHttpApi(unittest.TestCase):
                 chunk = resp.read(128)
                 self.assertIn(b"--frame", chunk)
                 self.assertIn(marker, chunk)
+
+
+class TestOkamLifecycleAndEdgeCases(unittest.TestCase):
+    def test_stop_during_spawn_reaps_process_and_blocks_stale_publish(self):
+        worker = CameraStreamWorker("okam_1", "Cam 1", "rtsp://127.0.0.1:554/live")
+        spawn_entered = threading.Event()
+        release_spawn = threading.Event()
+
+        fake_proc = MagicMock()
+        fake_proc.poll.return_value = None
+        fake_proc.stdout = io.BytesIO(b"")
+        fake_proc.stderr = io.BytesIO(b"")
+
+        def fake_popen(*args, **kwargs):
+            spawn_entered.set()
+            release_spawn.wait(timeout=2.0)
+            return fake_proc
+
+        with patch("core.okam_adapter.subprocess.Popen", side_effect=fake_popen):
+            self.assertTrue(worker.start())
+            self.assertTrue(spawn_entered.wait(timeout=1.5))
+
+            stop_done = threading.Event()
+
+            def do_stop():
+                worker.stop()
+                stop_done.set()
+
+            t = threading.Thread(target=do_stop, daemon=True)
+            t.start()
+            time.sleep(0.05)
+            release_spawn.set()
+            self.assertTrue(stop_done.wait(timeout=3.0))
+
+        fake_proc.terminate.assert_called()
+        self.assertEqual(worker.status, "stopped")
+        self.assertIsNone(worker.process)
+        self.assertIsNone(worker.get_fresh_frame())
+
+    def test_restart_during_blocked_read_and_concurrent_metrics(self):
+        worker = CameraStreamWorker("okam_1", "Cam 1", "rtsp://127.0.0.1:554/live")
+        read_entered = threading.Event()
+        unblock_read = threading.Event()
+        second_spawn = threading.Event()
+        spawn_count = [0]
+
+        class BlockingStdout:
+            def __init__(self, idx):
+                self.idx = idx
+
+            def read(self, n):
+                if self.idx == 1:
+                    read_entered.set()
+                    unblock_read.wait(timeout=2.0)
+                return b""
+
+            def close(self):
+                unblock_read.set()
+
+        def make_proc(*args, **kwargs):
+            spawn_count[0] += 1
+            idx = spawn_count[0]
+            if idx >= 2:
+                second_spawn.set()
+            p = MagicMock()
+            p.poll.side_effect = lambda: None if idx == 1 and not unblock_read.is_set() else 0
+            p.stdout = BlockingStdout(idx)
+            p.stderr = io.BytesIO(b"")
+            p.terminate.side_effect = unblock_read.set
+            p.kill.side_effect = unblock_read.set
+            return p
+
+        with patch("core.okam_adapter.subprocess.Popen", side_effect=make_proc):
+            worker.start()
+            self.assertTrue(read_entered.wait(timeout=1.5))
+
+            errors = []
+            stop_metrics = threading.Event()
+
+            def spam_metrics():
+                while not stop_metrics.is_set():
+                    try:
+                        m = worker.get_metrics()
+                        self.assertIn("activeFfmpegCount", m["health"])
+                    except Exception as e:
+                        errors.append(e)
+
+            mt = threading.Thread(target=spam_metrics, daemon=True)
+            mt.start()
+            self.assertTrue(worker.restart())
+            self.assertTrue(second_spawn.wait(timeout=2.0))
+            stop_metrics.set()
+            mt.join(timeout=1.0)
+            worker.stop()
+
+        self.assertEqual(errors, [])
+        self.assertGreaterEqual(spawn_count[0], 2)
+
+    def test_malformed_and_split_multipart_boundaries_and_recovery(self):
+        worker = CameraStreamWorker("okam_1", "Cam 1", "rtsp://127.0.0.1:554/live")
+        valid_jpeg = b"\xff\xd8\xff\xe0" + (b"\x00" * 32) + b"\xff\xd9"
+        # Split "--frame\r\n" across two chunks, plus garbage without closing delimiter
+        junk = b"X" * (MAX_FRAME_BYTES + 200)
+        part1 = b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + valid_jpeg + b"\r\n--fra"
+        part2 = b"me\r\nContent-Type: image/jpeg\r\n\r\n" + valid_jpeg + b"\r\n--frame\r\n"
+        chunks = [junk, part1, part2, b""]
+
+        class ScriptedStdout:
+            def __init__(self, items):
+                self.items = list(items)
+
+            def read(self, n):
+                if self.items:
+                    return self.items.pop(0)
+                worker.running = False
+                return b""
+
+            def close(self):
+                pass
+
+        proc = MagicMock()
+        proc.poll.return_value = None
+        proc.stdout = ScriptedStdout(chunks)
+        proc.stderr = io.BytesIO(b"")
+
+        with patch("core.okam_adapter.subprocess.Popen", return_value=proc):
+            worker.start()
+            deadline = time.time() + 2.0
+            while time.time() < deadline and worker.total_frames < 1:
+                time.sleep(0.02)
+            # While running before disconnect, frame is fresh; on exit/disconnect it clears
+            if worker.total_frames >= 1 and worker.status == "connected":
+                self.assertEqual(worker.get_fresh_frame(), valid_jpeg)
+            worker.stop()
+
+        self.assertGreaterEqual(worker.total_frames, 1)
+        self.assertIsNone(worker.get_fresh_frame())
+
+    def test_stale_snapshot_returns_503_and_nan_client_fps_rejected(self):
+        mgr = MultiCameraManager()
+        w = mgr.register_camera("okam_1", "O-Kam 1", "rtsp://127.0.0.1:554/live")
+        with w.lock:
+            w.status = "connected"
+            w.latest_frame = b"\xff\xd8\xff\xe0_STALE_\xff\xd9"
+            w.latest_frame_time = time.time() - 30.0  # older than 5s freshness
+
+        srv = ThreadedServer(("127.0.0.1", 0), HttpHandler, manager=mgr)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            with self.assertRaises(HTTPError) as ctx:
+                urlopen(f"http://127.0.0.1:{port}/api/cameras/okam_1/snapshot", timeout=2.0)
+            self.assertEqual(ctx.exception.code, 503)
+
+            # Recovery with fresh frame succeeds
+            with w.lock:
+                w.latest_frame = b"\xff\xd8\xff\xe0_FRESH_\xff\xd9"
+                w.latest_frame_time = time.time()
+            with urlopen(f"http://127.0.0.1:{port}/api/cameras/okam_1/snapshot", timeout=2.0) as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertIn(b"_FRESH_", resp.read())
+
+            # Invalid clientFps=NaN / Infinity must keep valid finite JSON
+            for bad_fps in ("NaN", "Infinity", "-5"):
+                with urlopen(f"http://127.0.0.1:{port}/api/cameras/okam_1/metrics?clientFps={bad_fps}", timeout=2.0) as resp:
+                    raw = resp.read().decode("utf-8")
+                    data = json.loads(raw)
+                    self.assertEqual(data["stages"]["browserRenderFps"], 0.0)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_prefixed_lens_ids_explicit_alias_quoted_rtsp_and_cwd_config(self):
+        tmp_dir = tempfile.mkdtemp(prefix="camhub_okam_cfg_")
+        old_cwd = os.getcwd()
+        try:
+            cfg_path = os.path.join(tmp_dir, "cfg.json")
+            with open(cfg_path, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "cameras": [
+                            {
+                                "id": "okam_parent",
+                                "name": "O-Kam",
+                                "type": "okam",
+                                "lenses": [
+                                    {"id": "okam_1", "name": "Main", "rtspUrl": "rtsp://127.0.0.1:554/a", "aliases": ["okam-main"]},
+                                    {"id": "2", "name": "PTZ", "rtspUrl": "rtsp://127.0.0.1:555/b", "aliases": ["okam-3"]},
+                                ],
+                            },
+                            {
+                                "id": "okam_legacy",
+                                "type": "okam",
+                                "cmd": 'python adapter.py --rtsp "rtsp://admin:TestPass@127.0.0.1:556/c" --port 8082',
+                            },
+                        ]
+                    },
+                    f,
+                )
+            mgr = create_manager_from_config(cfg_path)
+            self.assertIn("okam_1", mgr.workers)
+            self.assertNotIn("okam_okam_1", mgr.workers)
+            self.assertIn("okam_2", mgr.workers)
+            # Explicit alias okam-3 on okam_2 must NOT be overwritten by okam_1 fallback
+            self.assertIs(mgr.get_worker("okam-3"), mgr.get_worker("okam_2"))
+            self.assertEqual(mgr.get_worker("okam_legacy").rtsp_url, "rtsp://admin:TestPass@127.0.0.1:556/c")
+
+            # Config discovery from a different CWD finds project-root config/services_config.json
+            os.chdir(tmp_dir)
+            resolved = resolve_adapter_config_path("config/services_config.json")
+            self.assertIsNotNone(resolved)
+            self.assertTrue(os.path.isfile(resolved))
+        finally:
+            os.chdir(old_cwd)
+            shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 if __name__ == "__main__":

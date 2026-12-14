@@ -60,11 +60,18 @@ class TestDiagnosticsService(unittest.TestCase):
             shutil.rmtree(self.test_dir, ignore_errors=True)
 
     def test_sanitize_string(self):
-        # 1. RTSP credentials
+        # 1. RTSP credentials (including '@' inside password)
         raw_url = "rtsp://admin:TestOkamSecret99.@192.168.100.6:10554/live"
         s_url = sanitize_string(raw_url)
         self.assertNotIn("TestOkamSecret99.", s_url)
         self.assertEqual(s_url, "rtsp://admin:***@192.168.100.6:10554/live")
+
+        raw_at_url = "rtsp://admin:TestP@ss@Multi99@192.168.100.6:10554/live?botToken=999888777:SecretQueryTokenValue12345"
+        s_at_url = sanitize_string(raw_at_url)
+        self.assertNotIn("TestP@ss", s_at_url)
+        self.assertNotIn("Multi99", s_at_url)
+        self.assertNotIn("SecretQueryTokenValue12345", s_at_url)
+        self.assertIn("rtsp://admin:***@192.168.100.6:10554/live", s_at_url)
 
         # 2. CLI password flag
         raw_cli = "dotnet run --password SecretPass123. --ip 192.168.1.100"
@@ -78,6 +85,20 @@ class TestDiagnosticsService(unittest.TestCase):
         self.assertNotIn("ABCdefGHIjklMNOpqrSTUvwxYZ_extraSecretToken1234", s_tg)
         self.assertIn("[BOT_TOKEN_REDACTED]", s_tg)
 
+        # 4. Cross-module sanitizer parity on multi-@ URLs and query secrets
+        from core.health_monitor import sanitize_sensitive_data
+        from core.notification_center import sanitize_text
+        from core.okam_adapter import sanitize_rtsp_url
+        for fn in (sanitize_sensitive_data, sanitize_text):
+            res = fn(raw_at_url)
+            self.assertNotIn("Multi99", res)
+            self.assertNotIn("SecretQueryTokenValue12345", res)
+            self.assertIn("rtsp://admin:***@192.168.100.6:10554/live", res)
+        self.assertEqual(
+            sanitize_rtsp_url("rtsp://admin:TestP@ss@Multi99@192.168.100.6:10554/live"),
+            "rtsp://admin:***@192.168.100.6:10554/live",
+        )
+
     def test_sanitize_value_dict_recursive(self):
         data = {
             "credentials": {
@@ -88,7 +109,8 @@ class TestDiagnosticsService(unittest.TestCase):
             "commands": [
                 "dotnet run --password SecretPass123.",
                 "rtsp://admin:PassWord999@10.0.0.1/stream"
-            ]
+            ],
+            "cmd": ["dotnet", "run", "--password", "ArraySecret Pass!", "--ip", "10.0.0.2"],
         }
         sanitized = sanitize_value(data)
 
@@ -97,10 +119,12 @@ class TestDiagnosticsService(unittest.TestCase):
         self.assertNotIn("token_abc_123", json.dumps(sanitized))
         self.assertNotIn("SecretPass123.", json.dumps(sanitized))
         self.assertNotIn("PassWord999", json.dumps(sanitized))
+        self.assertNotIn("ArraySecret Pass!", json.dumps(sanitized))
 
         self.assertEqual(sanitized["credentials"]["password"], "[REDACTED]")
         self.assertEqual(sanitized["credentials"]["api_token"], "[REDACTED]")
         self.assertEqual(sanitized["credentials"]["normal_field"], "hello world")
+        self.assertEqual(sanitized["cmd"][3], "[REDACTED]")
 
     def test_software_versions(self):
         versions = self.service.get_software_versions()
@@ -204,6 +228,75 @@ class TestDiagnosticsService(unittest.TestCase):
         # Delete invalid filename should fail safely
         bad_ok, _ = self.service.delete_bundle("../evil.zip")
         self.assertFalse(bad_ok)
+
+
+class TestPhase10DiagnosticsFixes(unittest.TestCase):
+    def setUp(self):
+        self.test_dir = tempfile.mkdtemp(prefix="camhub_diag_p10_")
+
+    def tearDown(self):
+        shutil.rmtree(self.test_dir, ignore_errors=True)
+
+    def test_unacknowledged_alerts_canonical_ports_null_psutil_and_critical_parity(self):
+        mock_nc = MagicMock()
+        mock_nc.list_notifications.return_value = []
+        mock_nc.get_stats.return_value = {"totalCount": 1, "unreadCount": 0}
+
+        mock_sup = MagicMock()
+        mock_sup.get_status.return_value = {
+            "services": {
+                "cam-1": {"id": "cam-1", "state": "FAILED", "circuitBreakerTripped": True, "reason": "down"},
+                "cam-2": {"id": "cam-2", "state": "STOPPED", "circuitBreakerTripped": False, "reason": "off"},
+            }
+        }
+
+        cfg = {
+            "cameras": [
+                {"id": "cam-1", "name": "Canon 1", "port": 59991, "aliases": ["cam-2"]},
+                {"id": "cam-2", "name": "Canon 2", "port": 59992},
+            ]
+        }
+        svc = CamHubDiagnosticsService(
+            lambda: cfg,
+            base_dir=self.test_dir,
+            supervisor_manager=mock_sup,
+            notification_center=mock_nc,
+        )
+
+        # Recent errors checks unacknowledged_only=True
+        errs = svc.get_recent_errors()
+        mock_nc.list_notifications.assert_called_with(unacknowledged_only=True, limit=50)
+        self.assertEqual(len(errs["offlineCameras"]), 2)
+
+        # Canonical IDs win over aliases
+        with patch("core.diagnostics_service.test_tcp_port", return_value=(False, 1.0, "closed")):
+            ports = svc.check_ports(dashboard_port=3456)
+        self.assertEqual(ports["dashboard"]["port"], 3456)
+        self.assertEqual(ports["cameras"]["cam-2"]["name"], "Canon 2")
+
+        # When psutil import fails, memory fields are None instead of fabricated 16GB/8GB
+        real_import = __import__
+        def no_psutil(name, *args, **kwargs):
+            if name == "psutil":
+                raise ImportError("missing psutil")
+            return real_import(name, *args, **kwargs)
+
+        with patch("builtins.__import__", side_effect=no_psutil):
+            res = svc.get_system_resources()
+        self.assertIsNone(res["memory"]["totalGb"])
+        self.assertFalse(res["memory"]["available"])
+
+        # Uniform CRITICAL status across summary/Markdown/manifest + unique bundle names
+        with patch("core.diagnostics_service.test_tcp_port", return_value=(False, 1.0, "closed")):
+            b1 = svc.create_diagnostic_bundle(dashboard_port=3456)
+            b2 = svc.create_diagnostic_bundle(dashboard_port=3456)
+        self.assertNotEqual(b1["filename"], b2["filename"])
+        self.assertEqual(b1["manifest"]["overallStatus"], "CRITICAL")
+        with zipfile.ZipFile(b1["filePath"], "r") as zf:
+            md = zf.read("diagnostics_summary.md").decode("utf-8")
+            ports_json = json.loads(zf.read("ports_status.json").decode("utf-8"))
+        self.assertIn("**Overall System Status:** `CRITICAL`", md)
+        self.assertEqual(ports_json["dashboard"]["port"], 3456)
 
 
 if __name__ == "__main__":

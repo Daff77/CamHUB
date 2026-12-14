@@ -17,9 +17,14 @@ from http.cookies import SimpleCookie
 from urllib.parse import urlparse
 from typing import Dict, Any, Optional, Tuple, List, Set
 
+from core.env_config import get_effective_environ
+
 PBKDF2_ITERATIONS = 200_000
 SESSION_COOKIE_NAME = "camhub_session"
 DEFAULT_SESSION_TTL_SECONDS = 7 * 86400  # 7 days
+MAX_RATE_LIMIT_KEYS = 256
+MAX_ATTEMPTS_PER_KEY = 20
+_RATE_LIMIT_WINDOW_SECONDS = 60.0
 
 # Read-only API/proxy endpoints accessible to authenticated 'viewer' (and 'admin').
 # Everything else under /api or /proxy defaults to requiring 'admin'.
@@ -212,7 +217,8 @@ class AuthManager:
                 except Exception:
                     disk_data = {}
 
-            env_secret = os.environ.get("CAMHUB_AUTH_SECRET", "").strip()
+            env_map = get_effective_environ(base_dir=self.base_dir)
+            env_secret = env_map.get("CAMHUB_AUTH_SECRET", "").strip()
             secret_hex = env_secret or disk_data.get("secretKey", "")
             dirty = False
             if not secret_hex or len(secret_hex) < 32:
@@ -244,7 +250,7 @@ class AuthManager:
                 self._sessions = {}
 
             # Support environment variable user/token provisioning without storing plaintext
-            env_admin_pw = os.environ.get("CAMHUB_ADMIN_PASSWORD", "")
+            env_admin_pw = env_map.get("CAMHUB_ADMIN_PASSWORD", "")
             if env_admin_pw and "admin" not in self._users:
                 self._users["admin"] = {
                     "username": "admin",
@@ -254,7 +260,7 @@ class AuthManager:
                 }
                 dirty = True
 
-            env_viewer_pw = os.environ.get("CAMHUB_VIEWER_PASSWORD", "")
+            env_viewer_pw = env_map.get("CAMHUB_VIEWER_PASSWORD", "")
             if env_viewer_pw and "viewer" not in self._users:
                 self._users["viewer"] = {
                     "username": "viewer",
@@ -264,11 +270,11 @@ class AuthManager:
                 }
                 dirty = True
 
-            env_admin_tok = os.environ.get("CAMHUB_ADMIN_API_TOKEN", "").strip()
+            env_admin_tok = env_map.get("CAMHUB_ADMIN_API_TOKEN", "").strip()
             if env_admin_tok:
                 self._register_memory_token("env_admin", "admin", env_admin_tok)
 
-            env_viewer_tok = os.environ.get("CAMHUB_VIEWER_API_TOKEN", "").strip()
+            env_viewer_tok = env_map.get("CAMHUB_VIEWER_API_TOKEN", "").strip()
             if env_viewer_tok:
                 self._register_memory_token("env_viewer", "viewer", env_viewer_tok)
 
@@ -339,7 +345,7 @@ class AuthManager:
             has_admin_token = any(t.get("role") == "admin" for t in self._api_tokens)
             return not (has_admin or has_admin_token)
 
-    def set_user(self, username: str, password: str, role: str = "viewer") -> None:
+    def _validate_user_input(self, username: str, password: str, role: str) -> str:
         uname = (username or "").strip()
         if not uname or not re.match(r"^[A-Za-z0-9_.-]{2,64}$", uname):
             raise ValueError("Invalid username (use 2-64 alphanumeric, '_', '.', or '-' characters)")
@@ -347,15 +353,49 @@ class AuthManager:
             raise ValueError("Role must be 'admin' or 'viewer'")
         if not isinstance(password, str) or len(password) < 8:
             raise ValueError("Password must be at least 8 characters")
+        return uname
+
+    def _build_persisted_payload_locked(
+        self,
+        users: Dict[str, Dict[str, Any]],
+        sessions: Dict[str, Dict[str, Any]],
+        secret_hex: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        now = time.time()
+        clean_sessions = {sid_h: s for sid_h, s in sessions.items() if s.get("expiresAt", 0) > now}
+        persisted_tokens = [t for t in self._api_tokens if not t.get("ephemeral")]
+        return {
+            "secretKey": secret_hex or self._secret_key.decode("utf-8"),
+            "users": users,
+            "apiTokens": persisted_tokens,
+            "sessions": clean_sessions,
+        }
+
+    def _revoke_user_sessions_in_map(self, sessions: Dict[str, Dict[str, Any]], username: str) -> None:
+        stale_sids = [sid_h for sid_h, s in sessions.items() if s.get("username") == username]
+        for sid_h in stale_sids:
+            sessions.pop(sid_h, None)
+
+    def set_user(self, username: str, password: str, role: str = "viewer") -> None:
+        uname = self._validate_user_input(username, password, role)
+        pw_hash = hash_password(password)
 
         with self._lock:
-            self._users[uname] = {
+            staged_users = {k: dict(v) for k, v in self._users.items()}
+            staged_users[uname] = {
                 "username": uname,
                 "role": role,
-                "passwordHash": hash_password(password),
+                "passwordHash": pw_hash,
                 "updatedAt": int(time.time()),
             }
-            self._save_locked()
+            staged_sessions = {k: dict(v) for k, v in self._sessions.items()}
+            self._revoke_user_sessions_in_map(staged_sessions, uname)
+
+            payload = self._build_persisted_payload_locked(staged_users, staged_sessions)
+            _atomic_write_json(self.auth_file, payload)
+
+            self._users = staged_users
+            self._sessions = payload["sessions"]
             if not self.is_setup_required():
                 self._clear_bootstrap_token_locked()
 
@@ -387,40 +427,116 @@ class AuthManager:
         viewer_password: Optional[str] = None,
         client_key: str = "unknown",
     ) -> Tuple[bool, int, Dict[str, Any]]:
-        if not self._check_rate_limit(client_key):
-            return False, 429, {"error": "Too many attempts. Please wait before retrying."}
-
         with self._lock:
+            if not self._check_rate_limit_locked(client_key):
+                return False, 429, {"error": "Too many attempts. Please wait before retrying."}
             if not self.is_setup_required():
                 return False, 409, {"error": "Initial setup has already been completed"}
             expected = self._bootstrap_token or self._ensure_bootstrap_token_locked()
             provided = (bootstrap_token or "").strip()
             if not provided or not hmac.compare_digest(provided, expected):
-                self._record_failed_attempt(client_key)
+                self._record_failed_attempt_locked(client_key)
                 return False, 403, {
                     "error": "Invalid bootstrap token. Read token from config/auth_bootstrap.token on the host."
                 }
             try:
-                self.set_user(admin_username, admin_password, role="admin")
-                if viewer_password:
-                    self.set_user("viewer", viewer_password, role="viewer")
+                clean_admin = self._validate_user_input(admin_username, admin_password, "admin")
+                if viewer_password is not None and viewer_password != "":
+                    if clean_admin == "viewer":
+                        raise ValueError("Admin username cannot be 'viewer' when setting a viewer password")
+                    self._validate_user_input("viewer", viewer_password, "viewer")
             except ValueError as ve:
                 return False, 400, {"error": str(ve)}
 
-            session = self._issue_session_locked(admin_username.strip(), "admin")
-            return True, 200, session
+            now = time.time()
+            staged_users = {k: dict(v) for k, v in self._users.items()}
+            staged_users[clean_admin] = {
+                "username": clean_admin,
+                "role": "admin",
+                "passwordHash": hash_password(admin_password),
+                "updatedAt": int(now),
+            }
+            if viewer_password is not None and viewer_password != "":
+                staged_users["viewer"] = {
+                    "username": "viewer",
+                    "role": "viewer",
+                    "passwordHash": hash_password(viewer_password),
+                    "updatedAt": int(now),
+                }
 
-    def _check_rate_limit(self, client_key: str, window_sec: float = 60.0, max_failures: int = 10) -> bool:
-        now = time.time()
-        with self._lock:
-            attempts = [t for t in self._login_attempts.get(client_key, []) if (now - t) < window_sec]
-            self._login_attempts[client_key] = attempts
-            return len(attempts) < max_failures
+            staged_sessions = {k: dict(v) for k, v in self._sessions.items()}
+            self._revoke_user_sessions_in_map(staged_sessions, clean_admin)
+            if viewer_password is not None and viewer_password != "":
+                self._revoke_user_sessions_in_map(staged_sessions, "viewer")
 
-    def _record_failed_attempt(self, client_key: str) -> None:
+            session_id = secrets.token_urlsafe(24)
+            sid_hash = hash_api_token(session_id)
+            expires_at = now + self.session_ttl_seconds
+            staged_sessions[sid_hash] = {
+                "username": clean_admin,
+                "role": "admin",
+                "createdAt": int(now),
+                "expiresAt": int(expires_at),
+            }
+
+            try:
+                payload = self._build_persisted_payload_locked(staged_users, staged_sessions)
+                _atomic_write_json(self.auth_file, payload)
+            except Exception as e:
+                return False, 500, {"error": f"Failed to persist setup configuration: {e}"}
+
+            self._users = staged_users
+            self._sessions = payload["sessions"]
+            self._clear_bootstrap_token_locked()
+
+            token = self._sign_session_id(session_id)
+            return True, 200, {
+                "authenticated": True,
+                "username": clean_admin,
+                "role": "admin",
+                "token": token,
+                "expiresAt": int(expires_at * 1000),
+                "maxAgeSeconds": int(self.session_ttl_seconds),
+            }
+
+    def _prune_rate_limits_locked(self, now: float, window_sec: float) -> None:
+        expired_keys = []
+        for k, timestamps in self._login_attempts.items():
+            fresh = [t for t in timestamps if (now - t) < window_sec]
+            if fresh:
+                self._login_attempts[k] = fresh[-MAX_ATTEMPTS_PER_KEY:]
+            else:
+                expired_keys.append(k)
+        for k in expired_keys:
+            self._login_attempts.pop(k, None)
+
+    def _check_rate_limit_locked(self, client_key: str, window_sec: float = _RATE_LIMIT_WINDOW_SECONDS, max_failures: int = 10) -> bool:
         now = time.time()
+        key = (client_key or "unknown").strip() or "unknown"
+        self._prune_rate_limits_locked(now, window_sec)
+        if key not in self._login_attempts and len(self._login_attempts) >= MAX_RATE_LIMIT_KEYS:
+            key = "__overflow__"
+        attempts = self._login_attempts.get(key, [])
+        return len(attempts) < max_failures
+
+    def _check_rate_limit(self, client_key: str, window_sec: float = _RATE_LIMIT_WINDOW_SECONDS, max_failures: int = 10) -> bool:
         with self._lock:
-            self._login_attempts.setdefault(client_key, []).append(now)
+            return self._check_rate_limit_locked(client_key, window_sec=window_sec, max_failures=max_failures)
+
+    def _record_failed_attempt_locked(self, client_key: str, window_sec: float = _RATE_LIMIT_WINDOW_SECONDS) -> None:
+        now = time.time()
+        key = (client_key or "unknown").strip() or "unknown"
+        self._prune_rate_limits_locked(now, window_sec)
+        if key not in self._login_attempts and len(self._login_attempts) >= MAX_RATE_LIMIT_KEYS:
+            key = "__overflow__"
+        bucket = self._login_attempts.setdefault(key, [])
+        bucket.append(now)
+        if len(bucket) > MAX_ATTEMPTS_PER_KEY:
+            del bucket[:-MAX_ATTEMPTS_PER_KEY]
+
+    def _record_failed_attempt(self, client_key: str, window_sec: float = _RATE_LIMIT_WINDOW_SECONDS) -> None:
+        with self._lock:
+            self._record_failed_attempt_locked(client_key, window_sec=window_sec)
 
     def _sign_session_id(self, session_id: str) -> str:
         sig = hmac.new(self._secret_key, session_id.encode("utf-8"), hashlib.sha256).hexdigest()
@@ -451,16 +567,16 @@ class AuthManager:
     def authenticate_credentials(
         self, username: str, password: str, client_key: str = "unknown"
     ) -> Tuple[bool, int, Dict[str, Any]]:
-        if not self._check_rate_limit(client_key):
-            return False, 429, {"error": "Too many failed login attempts. Try again later."}
-
         uname = (username or "").strip()
         pw = password if isinstance(password, str) else ""
 
         with self._lock:
+            if not self._check_rate_limit_locked(client_key):
+                return False, 429, {"error": "Too many failed login attempts. Try again later."}
+
             user = self._users.get(uname)
             if not user or not verify_password(pw, user.get("passwordHash", "")):
-                self._record_failed_attempt(client_key)
+                self._record_failed_attempt_locked(client_key)
                 return False, 401, {"error": "Invalid username or password"}
 
             role = user.get("role", "viewer")
@@ -488,16 +604,23 @@ class AuthManager:
                     sess = self._sessions.get(sid_hash)
                     if sess:
                         if sess["expiresAt"] > now:
+                            uname = sess.get("username")
+                            user_rec = self._users.get(uname)
+                            if user_rec is None:
+                                self._sessions.pop(sid_hash, None)
+                                return None
+                            current_role = user_rec.get("role", "viewer")
+                            if current_role not in ("admin", "viewer"):
+                                current_role = "viewer"
                             return {
                                 "authenticated": True,
-                                "username": sess["username"],
-                                "role": sess["role"],
+                                "username": uname,
+                                "role": current_role,
                                 "sessionId": sid_hash,
                                 "authType": "session",
                             }
                         else:
                             self._sessions.pop(sid_hash, None)
-                            self._save_locked()
                             return None
 
             # 2. Registered API token (hashed SHA-256 comparison)
@@ -538,16 +661,23 @@ class AuthManager:
                 # If an explicit Authorization header was supplied and invalid, do NOT fall back
                 return None
 
-        # 2. Check HttpOnly session cookie
+        # 2. Check HttpOnly session cookie independently (resilient to invalid unrelated cookies)
         cookie_hdr = headers.get("Cookie", "")
         if cookie_hdr:
-            try:
-                cookie = SimpleCookie()
-                cookie.load(cookie_hdr)
-                if SESSION_COOKIE_NAME in cookie:
-                    candidate = cookie[SESSION_COOKIE_NAME].value
-                    return self.verify_token(candidate)
-            except Exception:
+            session_values: List[str] = []
+            for part in str(cookie_hdr).split(";"):
+                segment = part.strip()
+                if not segment or "=" not in segment:
+                    continue
+                cname, _, cval = segment.partition("=")
+                if cname.strip() == SESSION_COOKIE_NAME:
+                    val = cval.strip()
+                    if len(val) >= 2 and val[0] == '"' and val[-1] == '"':
+                        val = val[1:-1]
+                    session_values.append(val)
+            if len(session_values) == 1:
+                return self.verify_token(session_values[0])
+            if len(session_values) > 1:
                 return None
 
         return None
@@ -597,7 +727,8 @@ class AuthManager:
         for item in sec_cfg.get("allowedOrigins", []):
             if isinstance(item, str) and item.strip():
                 origins.add(item.strip().rstrip("/").lower())
-        env_origins = os.environ.get("CAMHUB_ALLOWED_ORIGINS", "")
+        env_map = get_effective_environ(base_dir=self.base_dir)
+        env_origins = env_map.get("CAMHUB_ALLOWED_ORIGINS", "")
         for item in env_origins.split(","):
             if item.strip():
                 origins.add(item.strip().rstrip("/").lower())
@@ -613,15 +744,27 @@ class AuthManager:
         sec_cfg = cfg.get("security", {})
         if not sec_cfg.get("trustProxyHeaders", True):
             return False
-        if client_ip is None:
-            # Direct unit-test method invocation without a live socket peer
-            return True
+        if not client_ip:
+            return False
         peer = str(client_ip).strip().lower()
         trusted_peers = {"127.0.0.1", "::1", "::ffff:127.0.0.1", "localhost"}
         for extra in sec_cfg.get("trustedProxyIps", []):
             if isinstance(extra, str) and extra.strip():
                 trusted_peers.add(extra.strip().lower())
         return peer in trusted_peers
+
+    @staticmethod
+    def _parse_authority(authority: str, default_port: int) -> Tuple[str, int]:
+        raw = (authority or "").strip().lower()
+        if not raw:
+            return "", default_port
+        try:
+            parsed = urlparse(f"//{raw}")
+            host = (parsed.hostname or "").lower()
+            port = parsed.port if parsed.port is not None else default_port
+            return host, port
+        except ValueError:
+            return "", default_port
 
     def is_origin_allowed(self, origin: str, headers, client_ip: Optional[str] = None) -> bool:
         """
@@ -655,16 +798,13 @@ class AuthManager:
         if parsed.netloc.lower() in candidate_hosts:
             return True
 
-        # Treat localhost and 127.0.0.1 on the exact same port as equivalent local loopback origins
-        loopback_names = {"localhost", "127.0.0.1", "[::1]"}
-        orig_host, _, orig_port = parsed.netloc.lower().rpartition(":")
-        if not orig_host:
-            orig_host, orig_port = parsed.netloc.lower(), ""
+        # Treat localhost, 127.0.0.1, and ::1 on the exact same effective port as equivalent local loopback origins
+        loopback_names = {"localhost", "127.0.0.1", "::1"}
+        default_port = 443 if parsed.scheme == "https" else 80
+        orig_host, orig_port = self._parse_authority(parsed.netloc, default_port)
         if orig_host in loopback_names:
             for ch in candidate_hosts:
-                ch_host, _, ch_port = ch.rpartition(":")
-                if not ch_host:
-                    ch_host, ch_port = ch, ""
+                ch_host, ch_port = self._parse_authority(ch, default_port)
                 if ch_host in loopback_names and ch_port == orig_port:
                     return True
 

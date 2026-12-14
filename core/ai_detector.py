@@ -129,7 +129,7 @@ class LocalObjectDetector:
         self.preferred_provider = provider.lower()
         self.confidence_threshold = confidence_threshold
         self.nms_threshold = nms_threshold
-        self.target_classes = [c.lower() for c in target_classes] if target_classes else None
+        self.target_classes = [c.lower() for c in target_classes] if target_classes is not None else None
 
         self.session = None
         self.input_name = "images"
@@ -139,6 +139,47 @@ class LocalObjectDetector:
         self.is_mock = False
 
         self._init_session()
+
+    @staticmethod
+    def normalize_roi(roi: Any) -> Optional[Tuple[float, float, float, float]]:
+        """Accept either [x1, y1, x2, y2] or {x, y, width, height} normalized ROI."""
+        if roi is None:
+            return None
+        try:
+            if isinstance(roi, dict):
+                rx1 = float(roi.get("x", 0.0))
+                ry1 = float(roi.get("y", 0.0))
+                rw = float(roi.get("width", 1.0))
+                rh = float(roi.get("height", 1.0))
+                rx2 = rx1 + rw
+                ry2 = ry1 + rh
+            elif isinstance(roi, (list, tuple)) and len(roi) == 4:
+                rx1, ry1, rx2, ry2 = (float(roi[0]), float(roi[1]), float(roi[2]), float(roi[3]))
+            else:
+                return None
+            rx1 = max(0.0, min(1.0, rx1))
+            ry1 = max(0.0, min(1.0, ry1))
+            rx2 = max(0.0, min(1.0, rx2))
+            ry2 = max(0.0, min(1.0, ry2))
+            if rx2 <= rx1 or ry2 <= ry1:
+                return None
+            return (rx1, ry1, rx2, ry2)
+        except (ValueError, TypeError):
+            return None
+
+    def _configure_input_from_session(self, session) -> None:
+        """Inspect and configure model input name, dtype, and shape from an ONNX session."""
+        inp = session.get_inputs()[0]
+        self.input_name = inp.name
+        if getattr(inp, "type", "") == "tensor(float16)":
+            self.input_dtype = np.float16
+        else:
+            self.input_dtype = np.float32
+
+        shape = getattr(inp, "shape", None) or (1, 3, 640, 640)
+        h = shape[2] if len(shape) > 2 and isinstance(shape[2], int) and shape[2] > 0 else 640
+        w = shape[3] if len(shape) > 3 and isinstance(shape[3], int) and shape[3] > 0 else 640
+        self.input_shape = (1, 3, h, w)
 
     def _init_session(self):
         """Initialize ONNX Runtime inference session with requested or auto provider."""
@@ -180,19 +221,7 @@ class LocalObjectDetector:
             )
             active = self.session.get_providers()
             self.active_provider = "DirectML" if "DmlExecutionProvider" in active else "CPU"
-            
-            # Inspect model input
-            inp = self.session.get_inputs()[0]
-            self.input_name = inp.name
-            if inp.type == "tensor(float16)":
-                self.input_dtype = np.float16
-            else:
-                self.input_dtype = np.float32
-
-            # Input shape: usually [1, 3, 640, 640]
-            h = inp.shape[2] if isinstance(inp.shape[2], int) else 640
-            w = inp.shape[3] if isinstance(inp.shape[3], int) else 640
-            self.input_shape = (1, 3, h, w)
+            self._configure_input_from_session(self.session)
             self.is_mock = False
         except Exception as e:
             logger.error(f"[AI] Failed to load ONNX model ({e}). Falling back to CPUExecutionProvider.")
@@ -203,6 +232,7 @@ class LocalObjectDetector:
                     providers=["CPUExecutionProvider"]
                 )
                 self.active_provider = "CPU"
+                self._configure_input_from_session(self.session)
                 self.is_mock = False
             except Exception as e_cpu:
                 logger.error(f"[AI] CPU initialization also failed ({e_cpu}). Enabling mock mode.")
@@ -215,11 +245,14 @@ class LocalObjectDetector:
         Returns: (input_tensor, (orig_w, orig_h), (pad_x, pad_y), scale)
         """
         orig_w, orig_h = img.size
+        if orig_w <= 0 or orig_h <= 0:
+            raise ValueError(f"Invalid empty image dimensions: {orig_w}x{orig_h}")
         target_w = self.input_shape[3]
         target_h = self.input_shape[2]
 
         scale = min(target_w / orig_w, target_h / orig_h)
-        new_w, new_h = int(orig_w * scale), int(orig_h * scale)
+        new_w = max(1, int(orig_w * scale))
+        new_h = max(1, int(orig_h * scale))
         resized = img.resize((new_w, new_h), Image.Resampling.BILINEAR)
 
         canvas = Image.new("RGB", (target_w, target_h), (114, 114, 114))
@@ -239,21 +272,25 @@ class LocalObjectDetector:
         image_or_bytes: Any,
         conf_threshold: Optional[float] = None,
         target_classes: Optional[List[str]] = None,
-        roi: Optional[Dict[str, float]] = None
+        roi: Any = None
     ) -> List[Dict[str, Any]]:
         """
         Run object detection on an image.
         Returns list of detected objects with normalized bounding boxes and confidence.
         """
-        t0 = time.perf_counter()
         if conf_threshold is None:
             conf_threshold = self.confidence_threshold
         targets = [c.lower() for c in target_classes] if target_classes is not None else self.target_classes
+        if targets is not None and len(targets) == 0:
+            return []
+        roi_bounds = self.normalize_roi(roi)
 
         # Load PIL image
         if isinstance(image_or_bytes, (str, os.PathLike)):
             img = Image.open(str(image_or_bytes)).convert("RGB")
         elif isinstance(image_or_bytes, bytes):
+            if not image_or_bytes:
+                return []
             img = Image.open(io.BytesIO(image_or_bytes)).convert("RGB")
         elif isinstance(image_or_bytes, Image.Image):
             img = image_or_bytes.convert("RGB")
@@ -261,16 +298,25 @@ class LocalObjectDetector:
             raise ValueError(f"Unsupported image type: {type(image_or_bytes)}")
 
         orig_w, orig_h = img.size
+        if orig_w <= 0 or orig_h <= 0:
+            return []
 
         # If in mock mode, return synthetic detections
         if self.is_mock or self.session is None:
-            return self._mock_detect(orig_w, orig_h, conf_threshold, targets, roi)
+            return self._mock_detect(orig_w, orig_h, conf_threshold, targets, roi_bounds)
 
         tensor, (w, h), (pad_x, pad_y), scale = self.preprocess(img)
 
         # Execute ONNX model
-        preds = self.session.run(None, {self.input_name: tensor})[0][0]
-        preds = preds.astype(np.float32) # ensure float32 for post-processing
+        raw_out = self.session.run(None, {self.input_name: tensor})[0]
+        if raw_out is None or len(raw_out) == 0:
+            return []
+        preds = raw_out[0]
+        if preds is None or len(preds) == 0 or getattr(preds, "shape", (0,))[0] == 0:
+            return []
+        preds = np.asarray(preds, dtype=np.float32) # ensure float32 for post-processing
+        if preds.ndim != 2 or preds.shape[0] == 0 or preds.shape[1] < 6:
+            return []
 
         # YOLO output format: [cx, cy, w, h, obj_conf, class_scores...]
         boxes_cxcywh = preds[:, :4]
@@ -313,7 +359,7 @@ class LocalObjectDetector:
             score = float(cand_scores[idx])
 
             # Class filtering (check either raw class or category)
-            if targets:
+            if targets is not None:
                 if raw_class_name.lower() not in targets and category.lower() not in targets:
                     continue
 
@@ -338,13 +384,10 @@ class LocalObjectDetector:
             }
 
             # ROI filter check if specified
-            if roi:
+            if roi_bounds is not None:
                 center_x = norm_box["x"] + norm_box["width"] / 2.0
                 center_y = norm_box["y"] + norm_box["height"] / 2.0
-                roi_x1 = roi.get("x", 0.0)
-                roi_y1 = roi.get("y", 0.0)
-                roi_x2 = roi_x1 + roi.get("width", 1.0)
-                roi_y2 = roi_y1 + roi.get("height", 1.0)
+                roi_x1, roi_y1, roi_x2, roi_y2 = roi_bounds
                 if not (roi_x1 <= center_x <= roi_x2 and roi_y1 <= center_y <= roi_y2):
                     continue
 
@@ -363,9 +406,12 @@ class LocalObjectDetector:
         orig_h: int,
         conf_threshold: float,
         targets: Optional[List[str]],
-        roi: Optional[Dict[str, float]]
+        roi: Any
     ) -> List[Dict[str, Any]]:
         """Deterministic mock detector for unit tests and fallback environments."""
+        if targets is not None and len(targets) == 0:
+            return []
+        roi_bounds = roi if isinstance(roi, tuple) and len(roi) == 4 else self.normalize_roi(roi)
         detections = [
             {
                 "class": "person",
@@ -384,13 +430,12 @@ class LocalObjectDetector:
         for d in detections:
             if d["confidence"] < conf_threshold:
                 continue
-            if targets and (d["class"] not in targets and d["category"] not in targets):
+            if targets is not None and (d["class"] not in targets and d["category"] not in targets):
                 continue
-            if roi:
+            if roi_bounds is not None:
                 cx = d["box"]["x"] + d["box"]["width"] / 2.0
                 cy = d["box"]["y"] + d["box"]["height"] / 2.0
-                rx1, ry1 = roi.get("x", 0.0), roi.get("y", 0.0)
-                rx2, ry2 = rx1 + roi.get("width", 1.0), ry1 + roi.get("height", 1.0)
+                rx1, ry1, rx2, ry2 = roi_bounds
                 if not (rx1 <= cx <= rx2 and ry1 <= cy <= ry2):
                     continue
             results.append(d)
@@ -469,6 +514,8 @@ class AIObjectDetectorWorker:
         self.frame_queue = queue.Queue(maxsize=1)
         self.running = False
         self.worker_thread = None
+        self._run_generation = 0
+        self._stop_event = threading.Event()
 
         # Telemetry metrics
         self.total_processed = 0
@@ -481,26 +528,53 @@ class AIObjectDetectorWorker:
 
     def start(self):
         """Start the background worker thread."""
-        if self.running:
-            return
-        self.running = True
-        self.worker_thread = threading.Thread(
-            target=self._worker_loop,
-            name="CamHub-AIWorker",
-            daemon=True
-        )
-        self.worker_thread.start()
+        with self._lock:
+            if self.running and self.worker_thread and self.worker_thread.is_alive():
+                return
+            self._run_generation += 1
+            run_gen = self._run_generation
+            work_queue = queue.Queue(maxsize=1)
+            stop_ev = threading.Event()
+            self.frame_queue = work_queue
+            self._stop_event = stop_ev
+            self.running = True
+            t = threading.Thread(
+                target=self._worker_loop,
+                args=(run_gen, work_queue, stop_ev),
+                name="CamHub-AIWorker",
+                daemon=True
+            )
+            self.worker_thread = t
+            t.start()
         logger.info(f"[AI] Worker thread started with provider: {self.detector.active_provider}")
 
     def stop(self):
-        """Stop worker cleanly."""
-        self.running = False
-        if self.worker_thread and self.worker_thread.is_alive():
+        """Stop worker cleanly without leaking queued frames or firing stale callbacks."""
+        with self._lock:
+            self.running = False
+            self._run_generation += 1
+            work_queue = self.frame_queue
+            stop_ev = self._stop_event
+            wt = self.worker_thread
+            self.worker_thread = None
+
+        stop_ev.set()
+        while True:
             try:
-                self.frame_queue.put_nowait(None) # wakeup sentinel
-            except queue.Full:
-                pass
-            self.worker_thread.join(timeout=1.0)
+                work_queue.get_nowait()
+            except queue.Empty:
+                break
+        try:
+            work_queue.put_nowait(None)
+        except queue.Full:
+            pass
+        if wt and wt is not threading.current_thread() and wt.is_alive():
+            wt.join(timeout=2.0)
+        while True:
+            try:
+                work_queue.get_nowait()
+            except queue.Empty:
+                break
 
     def submit_frame(self, frame_bytes: bytes, metadata: Dict[str, Any]) -> bool:
         """
@@ -508,45 +582,47 @@ class AIObjectDetectorWorker:
         Uses latest-frame dropping: if queue is occupied, replace the older frame.
         Returns True if accepted, False if dropped.
         """
-        if not self.running:
-            return False
+        with self._lock:
+            if not self.running:
+                return False
+            work_queue = self.frame_queue
 
         item = (frame_bytes, metadata)
         try:
-            self.frame_queue.put_nowait(item)
+            work_queue.put_nowait(item)
             return True
         except queue.Full:
             # Drop older frame and push newest
             try:
-                self.frame_queue.get_nowait()
+                work_queue.get_nowait()
                 with self._lock:
                     self.total_dropped += 1
             except queue.Empty:
                 pass
             try:
-                self.frame_queue.put_nowait(item)
+                work_queue.put_nowait(item)
                 return True
             except queue.Full:
                 with self._lock:
                     self.total_dropped += 1
                 return False
 
-    def _worker_loop(self):
+    def _worker_loop(self, run_gen: int, work_queue: queue.Queue, stop_ev: threading.Event):
         """Continuous worker thread loop."""
-        while self.running:
+        while self.running and not stop_ev.is_set() and run_gen == self._run_generation:
             try:
-                task = self.frame_queue.get(timeout=0.5)
+                task = work_queue.get(timeout=0.5)
             except queue.Empty:
                 continue
 
-            if task is None or not self.running:
+            if task is None or stop_ev.is_set() or not self.running or run_gen != self._run_generation:
                 break
 
             frame_bytes, metadata = task
             callback = metadata.get("callback")
+            t0 = time.perf_counter()
 
             try:
-                t0 = time.perf_counter()
                 roi = metadata.get("roi")
                 conf = metadata.get("confidenceThreshold")
                 targets = metadata.get("targetClasses")
@@ -561,6 +637,8 @@ class AIObjectDetectorWorker:
 
                 now = time.time()
                 with self._lock:
+                    if stop_ev.is_set() or run_gen != self._run_generation:
+                        break
                     self.total_processed += 1
                     self.last_latency_ms = round(latency_ms, 2)
                     self.last_inference_time = now
@@ -575,6 +653,8 @@ class AIObjectDetectorWorker:
                         self.measured_fps = 0.0
 
                 if callback and callable(callback):
+                    if stop_ev.is_set() or run_gen != self._run_generation:
+                        break
                     try:
                         callback(detections, metadata)
                     except Exception as cb_err:
@@ -583,11 +663,12 @@ class AIObjectDetectorWorker:
             except Exception as e:
                 logger.error(f"[AI] Inference error in worker loop: {e}")
 
-            # Throttle to prevent saturating the system
+            # Throttle to prevent saturating the system, waking immediately on stop()
             elapsed = (time.perf_counter() - t0)
             sleep_time = self.min_interval - elapsed
             if sleep_time > 0:
-                time.sleep(sleep_time)
+                if stop_ev.wait(sleep_time):
+                    break
 
     def get_metrics(self) -> Dict[str, Any]:
         """Return real-time AI worker performance metrics."""

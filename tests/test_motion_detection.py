@@ -287,5 +287,84 @@ class TestMotionDetection(unittest.TestCase):
         self.assertEqual(len(service.list_events()), 1)
 
 
+class TestPhase8MotionDetectionFixes(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.mkdtemp(prefix="camhub_motion_p8_")
+
+    def tearDown(self):
+        shutil.rmtree(self.temp_dir, ignore_errors=True)
+
+    def test_roi_offset_and_resolution_change_reset(self):
+        cfg = {
+            "analysisWidth": 320,
+            "analysisHeight": 180,
+            "motionThreshold": 25.0,
+            "minMotionAreaPercent": 2.0,
+            "maxMotionAreaPercent": 90.0,
+            "cooldownSeconds": 10.0,
+            "minEventDurationSeconds": 0.4,
+            "roi": [0.5, 0.0, 1.0, 1.0],
+        }
+        tracker = CameraMotionTracker("cam-roi", "ROI Cam", "http://fake/snap", cfg)
+        bg = create_synthetic_frame(320, 180, base_color=40)
+        fg = create_synthetic_frame(320, 180, base_color=40, box=[200, 40, 260, 120])
+
+        tracker.evaluate_frame(bg, now=1000.0)
+        tracker.evaluate_frame(fg, now=1000.1)
+        is_evt, evt = tracker.evaluate_frame(fg, now=1000.6)
+        self.assertTrue(is_evt)
+        self.assertGreaterEqual(evt["boundingBox"]["x"], 0.5)
+
+        # Changing analysis resolution resets background model cleanly without shape error
+        cfg["analysisWidth"] = 160
+        cfg["analysisHeight"] = 90
+        is_evt2, evt2 = tracker.evaluate_frame(fg, now=1001.0)
+        self.assertFalse(is_evt2)
+        self.assertIsNone(evt2)
+        self.assertEqual(tracker.background_model.shape, (90, 160))
+
+    def test_auto_trigger_recording_null_config_and_deepcopy(self):
+        from unittest.mock import MagicMock
+
+        rec_mgr = MagicMock()
+        rec_mgr.get_active_camera_ids.return_value = []
+        rec_mgr.trigger_motion_recording.side_effect = RuntimeError("disk offline")
+
+        cfg = {
+            "cameras": [
+                {"name": "Missing ID"},  # must be skipped without crashing
+                {"id": "cam-1", "name": "Cam 1", "port": 8080},
+            ],
+            "motionDetection": {
+                "autoTriggerRecording": True,
+                "motionClipDurationSeconds": 25,
+            },
+            "aiDetection": None,
+        }
+        svc = MotionDetectorService(lambda: cfg, base_dir=self.temp_dir, recording_manager=rec_mgr)
+        self.addCleanup(svc.stop)
+        svc._sync_trackers()
+        self.assertEqual(list(svc.trackers.keys()), ["cam-1"])
+
+        evt_in = {
+            "cameraId": "cam-1",
+            "cameraName": "Cam 1",
+            "score": 20.0,
+            "boundingBox": {"x": 0.1, "y": 0.1, "width": 0.2, "height": 0.2},
+            "durationSeconds": 1.0,
+            "timestamp": int(time.time() * 1000),
+            "isoTime": "2026-10-30 12:00:00",
+        }
+        # Must survive failed recording trigger and still persist the event
+        svc._record_event(evt_in, create_synthetic_frame())
+        rec_mgr.trigger_motion_recording.assert_called_once_with("cam-1", duration=25)
+        events = svc.list_events()
+        self.assertEqual(len(events), 1)
+
+        # Mutating returned event dict must not mutate index
+        events[0]["boundingBox"]["x"] = 0.99
+        self.assertEqual(svc.get_event(events[0]["id"])["boundingBox"]["x"], 0.1)
+
+
 if __name__ == "__main__":
     unittest.main()

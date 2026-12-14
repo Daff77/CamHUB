@@ -543,6 +543,166 @@ class TestFullProjectAuditFixes(unittest.TestCase):
         finally:
             rt2.stop_background_services(shutdown_children=False)
 
+    def test_phase11_http_proxies_validation_ptz_speed_and_delete_guards(self):
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        captured_upstream = []
+
+        class MockUpstream(BaseHTTPRequestHandler):
+            def do_GET(self):
+                captured_upstream.append(self.path)
+                if self.path == "/custom/snap":
+                    self.send_response(503)
+                    self.end_headers()
+                    self.wfile.write(b"stale")
+                elif self.path.startswith("/custom/metrics"):
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(b'{"sourceFps":12}')
+                elif self.path == "/custom/stream":
+                    self.send_response(503)
+                    self.end_headers()
+                    self.wfile.write(b"busy")
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        up_srv = HTTPServer(("127.0.0.1", 0), MockUpstream)
+        up_port = up_srv.server_address[1]
+        up_thread = threading.Thread(target=up_srv.serve_forever, daemon=True)
+        up_thread.start()
+
+        cfg = {
+            "cameras": [
+                {
+                    "id": "okam_1",
+                    "name": "Fixed 1",
+                    "port": up_port,
+                    "type": "okam",
+                    "ptzSupported": False,
+                    "snapshotPath": "/custom/snap",
+                    "metricsPath": "/custom/metrics",
+                    "streamPath": "/custom/stream",
+                },
+                {
+                    "id": "okam_2",
+                    "name": "PTZ 2",
+                    "port": up_port,
+                    "type": "okam",
+                    "ptzSupported": True,
+                    "onvifHost": "192.0.2.9",
+                },
+            ]
+        }
+        rt = CamHubRuntime(
+            base_dir=self.tmp_dir,
+            static_dir=self.web_dir,
+            config_provider=lambda: cfg,
+            enable_ai_on_init=False,
+        )
+        rt.auth_manager.set_user("admin1", "AdminPass!1234", role="admin")
+        _, _, admin_sess = rt.auth_manager.authenticate_credentials("admin1", "AdminPass!1234", client_key="t-p11")
+        admin_tok = admin_sess["token"]
+
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), create_camhub_handler(rt))
+        httpd.daemon_threads = True
+        t = threading.Thread(target=httpd.serve_forever, daemon=True)
+        t.start()
+        base_url = f"http://127.0.0.1:{httpd.server_address[1]}"
+
+        try:
+            hdr = {"Authorization": f"Bearer {admin_tok}"}
+
+            # /api/cameras includes ptzSupported accurately
+            st_cams, _, raw_cams = _http_call(f"{base_url}/api/cameras", headers=hdr)
+            self.assertEqual(st_cams, 200)
+            cams = json.loads(raw_cams.decode("utf-8"))["cameras"]
+            by_id = {c["id"]: c for c in cams}
+            self.assertFalse(by_id["okam_1"]["ptzSupported"])
+            self.assertTrue(by_id["okam_2"]["ptzSupported"])
+
+            # Proxy routes honor explicit paths and quote clientFps + propagate 503
+            st_snap, _, _ = _http_call(f"{base_url}/proxy/snapshot/okam_1", headers=hdr)
+            self.assertEqual(st_snap, 503)
+            st_stream, _, _ = _http_call(f"{base_url}/proxy/stream/okam_1", headers=hdr)
+            self.assertEqual(st_stream, 503)
+            st_met, _, _ = _http_call(f"{base_url}/proxy/metrics/okam_1?clientFps=12%26evil%3D1", headers=hdr)
+            self.assertEqual(st_met, 200)
+            self.assertIn("/custom/snap", captured_upstream)
+            self.assertIn("/custom/stream", captured_upstream)
+            self.assertTrue(any(p.startswith("/custom/metrics?clientFps=") and "&evil=" not in p for p in captured_upstream))
+
+            # PTZ speed=0 preserved (not coerced to 0.5) & preset message 1-10
+            recorded_speeds = []
+            def fake_move(cid, direction, speed=0.5, duration_ms=None, mode="continuous"):
+                recorded_speeds.append(speed)
+                return True, "OK"
+            with patch.object(rt.ptz_service, "move", side_effect=fake_move):
+                st_ptz, _, _ = _http_call(
+                    f"{base_url}/api/ptz/move?id=okam_2",
+                    method="POST",
+                    headers=hdr,
+                    json_body={"direction": "left", "speed": 0},
+                )
+                self.assertEqual(st_ptz, 200)
+            self.assertEqual(recorded_speeds, [0])
+
+            st_pre_miss, _, raw_pre_miss = _http_call(
+                f"{base_url}/api/ptz/preset?id=okam_2&action=goto",
+                method="POST",
+                headers=hdr,
+                json_body={},
+            )
+            self.assertEqual(st_pre_miss, 400)
+            self.assertIn("1-10", json.loads(raw_pre_miss.decode("utf-8"))["error"])
+
+            # Recording duration validation rejects negative/NaN/string with 400 & accepts floats
+            st_bad_dur, _, _ = _http_call(
+                f"{base_url}/api/recordings/trigger-motion?id=okam_1",
+                method="POST",
+                headers=hdr,
+                json_body={"duration": "abc"},
+            )
+            self.assertEqual(st_bad_dur, 400)
+            with patch.object(rt.recording_manager, "trigger_motion_recording", return_value=(True, "ok")) as rec_trig:
+                st_flt_dur, _, _ = _http_call(
+                    f"{base_url}/api/recordings/trigger-motion?id=okam_1",
+                    method="POST",
+                    headers=hdr,
+                    json_body={"duration": 14.6},
+                )
+                self.assertEqual(st_flt_dur, 200)
+                rec_trig.assert_called_once_with("okam_1", duration=14.6)
+
+            with patch.object(rt.recording_manager, "start_recording", return_value=(True, "ok")) as rec_start:
+                st_frac_man, _, _ = _http_call(
+                    f"{base_url}/api/recordings/start?id=okam_1",
+                    method="POST",
+                    headers=hdr,
+                    json_body={"duration": 0.25},
+                )
+                self.assertEqual(st_frac_man, 200)
+                rec_start.assert_called_once_with("okam_1", mode="manual", duration=0.25)
+
+            # DELETE /api/notifications requires ?id= or explicit ?all=true
+            rt.notification_center.notify("camera_offline", "okam_1", "O-Kam 1", "critical", "Down", "Offline")
+            st_del_no_args, _, _ = _http_call(f"{base_url}/api/notifications", method="DELETE", headers=hdr)
+            self.assertEqual(st_del_no_args, 400)
+            self.assertEqual(rt.notification_center.get_stats()["totalCount"], 1)
+            st_del_all, _, _ = _http_call(f"{base_url}/api/notifications?all=true", method="DELETE", headers=hdr)
+            self.assertEqual(st_del_all, 200)
+            self.assertEqual(rt.notification_center.get_stats()["totalCount"], 0)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            up_srv.shutdown()
+            up_srv.server_close()
+            rt.stop_background_services(shutdown_children=False)
+
 
 if __name__ == "__main__":
     unittest.main()
