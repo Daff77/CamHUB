@@ -1,152 +1,313 @@
-# CamHub — Unified Camera Monitor
+<div align="center">
 
-A local-first, privacy-focused dashboard for viewing mixed-brand IP cameras via local streaming adapters (such as `V380Decoder`). CamHub runs completely within your Local Area Network (LAN), never transmits camera credentials over the internet, and does not require third-party cloud accounts.
+# CamHUB — Local-First Multi-Camera Command Center
 
----
+**Unified live monitoring, ONVIF PTZ control, local Edge AI detection, MP4 NVR recording, and self-healing supervision for mixed-brand IP cameras — 100% on your own LAN.**
 
-## 📷 Integrated Cameras
+![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=for-the-badge&logo=python&logoColor=white)
+![Edge AI](https://img.shields.io/badge/Edge%20AI-ONNX%20%7C%20DirectML-00A4EF?style=for-the-badge)
+![ONVIF](https://img.shields.io/badge/PTZ-ONVIF%20Profile%20S-3BE8B0?style=for-the-badge)
+![Privacy](https://img.shields.io/badge/Zero%20Cloud-LAN%20First-6AA9E8?style=for-the-badge)
 
-### 1. V380 Pro — Kamera 1 (Utama / Indoor)
-- **Device Protocol:** LAN P2P decoded locally via `V380Decoder`
-- **Decoder HTTP Port:** `8080`
-- **Live Stream (MJPEG):** `http://192.168.100.11:8080/stream.mjpg`
-- **Snapshot Endpoint:** `http://192.168.100.11:8080/snapshot`
+<br />
 
-### 2. V380 Pro — Garasi
-- **Device IP:** `192.168.100.4` (Device ID: `97357757`)
-- **Decoder HTTP Port:** `8081`
-- **Live Stream (MJPEG):** `http://192.168.100.11:8081/stream.mjpg`
-- **Snapshot Endpoint:** `http://192.168.100.11:8081/snapshot`
+<img src="docs/assets/camhub-banner.png" alt="CamHUB Command Center UI Preview" width="900" />
 
-### 3. O-Kam Pro / VStarcam — Kamera 3
-- **Device IP:** `192.168.100.6`
-- **Native RTSP Port:** `10554` (Lens 1) & `10555` (Lens 2)
-- **Local Adapter:** `core/okam_adapter.py`
-- **Decoder HTTP Port:** `8082`
-- **Live Stream (MJPEG):** `http://192.168.100.11:8082/stream.mjpg`
-- **Snapshot Endpoint:** `http://192.168.100.11:8082/snapshot`
-- **Telemetry Metrics:** `http://192.168.100.11:8082/api/metrics`
+*CamHUB Command Center — Multi-camera live view, Edge AI bounding boxes, ONVIF PTZ control, and real-time FPS telemetry.*
+
+</div>
 
 ---
 
-## 🚀 How to Run CamHUB
+## Why CamHUB?
 
-### Step 1: Ensure Local Decoders are Running
+Most budget and mixed-brand CCTV cameras trap you inside vendor-locked mobile apps, cloud subscriptions, or multiple incompatible browser plugins. **CamHUB** brings all of your cameras into a single lightweight local web dashboard without sending video or credentials to third-party servers:
 
-Both cameras require their respective local decoder instances to remain running in PowerShell/Terminal windows on this laptop:
-
-#### Start Decoder for Kamera 1 (Port 8080):
-```powershell
-cd "$HOME\V380Decoder-Latest"
-
-$user1 = Read-Host "Username kamera 1"
-$secure1 = Read-Host "Password kamera 1" -AsSecureString
-$ptr1 = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure1)
-$pass1 = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($ptr1)
-
-dotnet run --no-build -- `
-  --id 124095217 `
-  --username $user1 `
-  --password $pass1 `
-  --ip 192.168.100.24 `
-  --port 8800 `
-  --source lan `
-  --output rtsp `
-  --quality sd `
-  --enable-api `
-  --http-port 8080 `
-  --rtsp-port 8554 `
-  --debug
-
-[Runtime.InteropServices.Marshal]::ZeroFreeBSTR($ptr1)
-Remove-Variable pass1, secure1, user1 -ErrorAction SilentlyContinue
-```
-
-#### Start Decoder for Kamera 2 — Garasi (Port 8081):
-```powershell
-cd "$HOME\V380Decoder-Fork"
-
-$user2 = Read-Host "Username kamera 2"
-$secure2 = Read-Host "Password kamera 2" -AsSecureString
-$ptr2 = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure2)
-$pass2 = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($ptr2)
-
-dotnet run --no-build -- `
-  --id 97357757 `
-  --username $user2 `
-  --password $pass2 `
-  --source cloud `
-  --output rtsp `
-  --quality sd `
-  --enable-api `
-  --http-port 8081 `
-  --rtsp-port 8555 `
-  --debug
-
-[Runtime.InteropServices.Marshal]::ZeroFreeBSTR($ptr2)
-Remove-Variable pass2, secure2, user2 -ErrorAction SilentlyContinue
-```
-
-#### Start Adapter for Kamera 3 — O-Kam Pro (Port 8082):
-```powershell
-cd "C:\DaffaP\Project df\CamHUB"
-
-# Jalankan adapter RTSP-to-MJPEG untuk O-Kam Pro
-python core/okam_adapter.py --port 8082 --config config/services_config.json
-```
-
-### Step 2: Serve the Dashboard & Service Manager
-
-Open PowerShell in this project folder (`C:\DaffaP\Project df\CamHUB`):
-
-```powershell
-python server.py --port 3000
-```
-*(Catatan: Menjalankan `server.py` memungkinkan tombol **"Run all cameras"** di dasbor web untuk otomatis menyalakan seluruh background decoder tanpa perlu membuka 3 jendela terminal terpisah).*
-
-### Step 3: Open in Browser
-
-Open Google Chrome or any modern browser and navigate to:
-```
-http://127.0.0.1:3000
-```
-*(or `http://localhost:3000`)*
-
-Cukup klik tombol hijau **"▶ Run all cameras"** di pojok kanan atas dasbor untuk menyalakan ketiga kamera sekaligus!
+- **Works with Mixed-Brand Cameras:** Unifies standard **RTSP** IP cameras (Hikvision, Dahua, Tapo, Reolink, etc.), **O-Kam Pro / VStarcam** multi-lens cameras, **ONVIF** motorized PTZ cameras, and **V380 Pro** P2P cameras (`V380Decoder`).
+- **Zero-Cloud Privacy:** Streams, snapshots, recordings, AI inference, and user credentials stay on your host machine. Secrets live in `.env` (never committed) and are automatically redacted from logs, metrics, and diagnostic bundles.
+- **Single-Port Remote Access Ready:** Built-in reverse proxy routes (`/proxy/stream/<id>`, `/proxy/snapshot/<id>`, `/proxy/metrics/<id>`) let you monitor every camera securely over one HTTPS **Ngrok** tunnel with zero Mixed Content errors.
 
 ---
 
-## 🔍 How to Test Both Cameras from the Dashboard
+## Featured Capabilities
 
-1. **Check Camera 2 (Garasi):**
-   - With the port 8081 decoder running, the second card will immediately show the green `● LIVE · Connected` status badge, display a `● LIVE` overlay indicator, and render the live video feed.
-2. **Check Camera 1 (Kamera 1):**
-   - If the port 8080 decoder is not yet running, the card will display `● No Signal / Offline` and a clear diagnostic message: *"Cannot reach local decoder on port :8080"*.
-   - Start the decoder on port 8080 in a terminal.
-   - Click **"↻ Retry Connection"** on the card or **"↻ Refresh feeds"** in the top navigation bar.
-   - The card will transition to `Connecting…` and then directly to `Live · Connected`.
-3. **Check Camera 3 (O Kam Pro):**
-   - Displays `Not Configured` with a prompt to set up when its protocol is verified.
-   - Click **"⚙ Configure"** to set its stream URL whenever ready.
-
-## 🌐 Remote Access with Ngrok
-
-CamHUB comes with built-in reverse proxy endpoints (`/proxy/stream/<camera_id>`, `/proxy/snapshot/<camera_id>`, `/proxy/metrics/<camera_id>`) that allow full multi-camera monitoring over a single Ngrok tunnel (port 3000) with zero Mixed Content issues.
-
-### Quick Start:
-```powershell
-# Jalankan tunnel otomatis (PowerShell)
-.\scripts\start_ngrok.ps1
-```
-*(Atau cukup klik ganda `start_ngrok.bat` di root direktori project)*.
-
-Buka URL HTTPS yang diberikan Ngrok (contoh: `https://xxxx.ngrok-free.app`) di smartphone atau laptop dari luar rumah. Panduan lengkap tersedia di [`docs/NGROK_SETUP.md`](docs/NGROK_SETUP.md).
+| Area | What CamHUB Includes |
+|---|---|
+| **Live View & Multi-Lens** | Focus & Grid views, digital zoom & pan (`1.0x–4.0x`), 3-in-1 hardware lens selector, Three Screens O-Kam Pro view, circular-reveal Dark/Light theme (`T`), and Quick Finder (`Ctrl+K`). |
+| **ONVIF PTZ Control** | 8-way directional D-Pad, Continuous & Step (pulse) modes, optical/digital zoom, up to 10 presets, WS-Security `UsernameToken` Digest + HTTP Digest auth, and keyboard control. |
+| **Local Edge AI & Motion** | Frame-differencing motion tracker paired with ONNX object detection (`onnxruntime-directml` GPU or CPU fallback) for `person`, `car`, `motorcycle`, and `animal` with ROI zones. |
+| **NVR Recording & Playback** | FFmpeg segmented `.mp4` recording (manual continuous, timed, or auto-triggered on motion), in-browser playback with HTTP `206` Range seeking, and playback/recording delete locks. |
+| **Smart Storage Retention** | Configurable age & disk quota limits for recordings, event snapshots, and temp/corrupt files, plus self-healing index reconciliation (`recordings_index.json` / `events_index.json`). |
+| **Health & Auto-Recovery** | Multi-signal monitoring (TCP port, HTTP metrics, frame freshness, frozen-frame hashing) with exponential backoff restarts and per-camera circuit breakers. |
+| **Notifications & Diagnostics** | Cooldown-grouped alerts with plain-text Telegram Bot delivery, plus one-click redacted diagnostic ZIP bundles (port checks, logs, system metrics, sanitized config). |
+| **Role-Based Security** | Host-generated bootstrap token setup, PBKDF2-HMAC-SHA256 user passwords (`admin` / `viewer`), HMAC-signed `HttpOnly` session cookies, origin checks, and login rate limiting. |
 
 ---
 
-## 🔒 Security Best Practices
+## Architecture Overview
 
-- **Zero Credentials Stored:** CamHub never stores or logs camera usernames or passwords. Passwords are used only in local decoder terminal flags.
-- **LAN-Only Streaming:** All streams operate strictly within your private subnet (`192.168.100.x`).
-- **No Internet Port Forwarding:** Do not expose ports 8080, 8081, or RTSP ports to the public internet. For remote access, use a secure VPN such as WireGuard or Tailscale.
-- **Mixed Content Avoidance:** CamHub is served via local HTTP (`http://127.0.0.1:3000`), allowing standard browsers to load local HTTP MJPEG streams seamlessly without mixed-content blocks.
+```mermaid
+flowchart LR
+    subgraph Cameras["Your Local CCTV Cameras"]
+        RTSP["Generic RTSP / IP Cam\n(Hikvision, Dahua, Tapo, Reolink)"]
+        OKAM["O-Kam / VStarcam\n(Multi-Lens RTSP + ONVIF)"]
+        V380["V380 Pro Camera\n(LAN P2P)"]
+    end
+
+    subgraph Adapters["Local Stream Bridges"]
+        OA["core/okam_adapter.py\n(FFmpeg RTSP → MJPEG & Snapshot)"]
+        V3D["V380Decoder\n(Local HTTP + ONVIF Bridge)"]
+    end
+
+    subgraph Core["server.py · CamHubRuntime"]
+        HM["Health Monitor & Auto-Recovery"]
+        REC["Recording Manager (FFmpeg MP4)"]
+        AI["Motion & Edge AI (ONNX / DirectML)"]
+        PTZ["PTZ Service (ONVIF SOAP / HTTP)"]
+        AUTH["AuthManager & RBAC"]
+        NOTIF["Notification Center & Telegram"]
+    end
+
+    subgraph Clients["Browser & Remote Access"]
+        WEB["web/ SPA Dashboard\n(http://127.0.0.1:3000)"]
+        NGROK["Optional Ngrok HTTPS Tunnel\n(Single Port 3000 Proxy)"]
+    end
+
+    RTSP --> OA
+    OKAM --> OA
+    V380 --> V3D
+    OKAM -. "Direct ONVIF PTZ" .-> PTZ
+    OA --> Core
+    V3D --> Core
+    Core --> WEB
+    WEB -. "Optional Remote HTTPS" .-> NGROK
+```
+
+---
+
+## How to Set Up CamHUB with Your Own CCTV
+
+You can connect **any RTSP-capable IP camera, ONVIF PTZ camera, O-Kam/VStarcam, or V380 camera** on your network in a few minutes.
+
+### Prerequisites
+
+1. **Python 3.10+**
+2. **FFmpeg** installed and available on your system `PATH` (used by `core/okam_adapter.py` and `core/recording_manager.py`).
+   - Verify with: `ffmpeg -version`
+3. *(Optional)* **.NET SDK** — only needed if you have **V380 Pro** cameras decoded via `V380Decoder`.
+4. *(Optional)* **Node.js 20+** — only needed to run the frontend unit test suite (`tests/web_app.test.cjs`).
+5. *(Optional)* **Ngrok CLI** — only needed if you want secure HTTPS access outside your home/office LAN.
+
+---
+
+### Step 1: Clone & Install Python Dependencies
+
+```powershell
+git clone https://github.com/Daff77/CamHUB.git
+cd CamHUB
+pip install -r requirements.txt
+```
+
+> **Tip:** `requirements.txt` includes `onnxruntime-directml` for GPU-accelerated AI detection on Windows. If no DirectML GPU is available, CamHUB automatically falls back to CPU inference.
+
+---
+
+### Step 2: Configure Secrets in `.env`
+
+Copy `.env.example` to `.env` and fill in your local camera credentials (`.env` is git-ignored so your passwords stay private):
+
+```powershell
+Copy-Item .env.example .env
+```
+
+Edit `.env` with your own camera IPs, usernames, and passwords:
+
+```dotenv
+# Example custom camera variables (reference them in config/services_config.json)
+CAMHUB_CAM1_IP=192.168.1.50
+CAMHUB_CAM1_USER=admin
+CAMHUB_CAM1_PASS=your_camera_password
+
+# Optional Telegram alerts
+CAMHUB_TELEGRAM_BOT_TOKEN=
+CAMHUB_TELEGRAM_CHAT_ID=
+```
+
+---
+
+### Step 3: Add Your Own CCTV Cameras (`config/services_config.json`)
+
+CamHUB reads its camera fleet from [`config/services_config.json`](config/services_config.json) (you can start from [`config/services_config.example.json`](config/services_config.example.json)). Below are ready-to-use templates for the most common CCTV setups:
+
+#### Option A: Any Standard RTSP IP Camera (Hikvision, Dahua, TP-Link Tapo, Reolink, etc.)
+
+CamHUB includes [`core/okam_adapter.py`](core/okam_adapter.py), which works as a **universal RTSP-to-MJPEG bridge** for any RTSP URL using FFmpeg. Give each camera a unique `id`, `port`, and `rtsp://` command:
+
+```json
+{
+  "id": "front-gate",
+  "name": "Front Gate · Hikvision",
+  "ip": "${CAMHUB_CAM1_IP:-192.168.1.50}",
+  "port": 8080,
+  "type": "rtsp",
+  "ptzSupported": false,
+  "rtspUrl": "rtsp://${CAMHUB_CAM1_USER:-admin}:${CAMHUB_CAM1_PASS}@${CAMHUB_CAM1_IP:-192.168.1.50}:554/Streaming/Channels/101",
+  "rtspTransport": "tcp",
+  "streamPath": "/stream.mjpg",
+  "snapshotPath": "/snapshot",
+  "metricsPath": "/api/metrics",
+  "cmd": [
+    "python", "-u", "core/okam_adapter.py",
+    "--host", "127.0.0.1",
+    "--port", "8080",
+    "--camera-id", "front-gate",
+    "--rtsp", "rtsp://${CAMHUB_CAM1_USER:-admin}:${CAMHUB_CAM1_PASS}@${CAMHUB_CAM1_IP:-192.168.1.50}:554/Streaming/Channels/101"
+  ]
+}
+```
+
+<details>
+<summary>Common RTSP URL paths by CCTV brand</summary>
+
+| Brand / Device | Typical RTSP Path |
+|---|---|
+| **Hikvision** | `rtsp://USER:PASS@IP:554/Streaming/Channels/101` (main) / `102` (sub) |
+| **Dahua / Amcrest** | `rtsp://USER:PASS@IP:554/cam/realmonitor?channel=1&subtype=0` |
+| **TP-Link Tapo** | `rtsp://USER:PASS@IP:554/stream1` (HD) / `stream2` (SD) |
+| **Reolink** | `rtsp://USER:PASS@IP:554/h264Preview_01_main` |
+| **O-Kam / VStarcam** | `rtsp://USER:PASS@IP:10554/tcp/av0_0` (or `10555/tcp/av0_0`) |
+
+> **Tip:** If your camera password contains special characters like `@`, `#`, or `:`, URL-encode them (e.g. `@` → `%40`) inside the RTSP URL, or verify the URL first with `ffplay "rtsp://..."`.
+
+</details>
+
+#### Option B: Camera with Motorized ONVIF PTZ
+
+If your camera supports **ONVIF Profile S** pan/tilt/zoom (such as O-Kam Pro PTZ or generic ONVIF cameras), add the `onvif*` fields and set `"ptzSupported": true`:
+
+```json
+{
+  "id": "ptz-driveway",
+  "name": "Driveway · ONVIF PTZ",
+  "ip": "${CAMHUB_PTZ_IP:-192.168.1.60}",
+  "port": 8082,
+  "type": "okam",
+  "ptzSupported": true,
+  "rtspUrl": "rtsp://${CAMHUB_PTZ_USER:-admin}:${CAMHUB_PTZ_PASS}@${CAMHUB_PTZ_IP:-192.168.1.60}:10555/tcp/av0_0",
+  "rtspTransport": "tcp",
+  "streamPath": "/api/cameras/ptz-driveway/stream.mjpg",
+  "snapshotPath": "/api/cameras/ptz-driveway/snapshot",
+  "metricsPath": "/api/cameras/ptz-driveway/metrics",
+  "onvifHost": "${CAMHUB_PTZ_IP:-192.168.1.60}",
+  "onvifPort": "${CAMHUB_PTZ_ONVIF_PORT:-10080}",
+  "onvifPtzPath": "/onvif/ptz_services",
+  "onvifProfileToken": "${CAMHUB_PTZ_ONVIF_PROFILE:-PROFILE_000}",
+  "onvifUsername": "${CAMHUB_PTZ_USER:-admin}",
+  "onvifPassword": "${CAMHUB_PTZ_PASS}"
+}
+```
+
+> CamHUB automatically supports both **WS-Security `UsernameToken` Digest** and **HTTP Digest** challenge authentication when talking to your ONVIF device.
+
+#### Option C: Multi-Camera Shared Adapter (e.g., O-Kam Multi-Lens)
+
+Multiple RTSP cameras can share one `core/okam_adapter.py` HTTP listener on port `8082` (each lens gets its own worker, frame buffer, and `/api/cameras/<id>/stream.mjpg` endpoint). See [`config/services_config.example.json`](config/services_config.example.json) for a full 3-camera shared-port example (`okam_1`, `okam_2`, `okam_3`).
+
+#### Option D: V380 Pro P2P Cameras (`V380Decoder`)
+
+If you use V380 P2P cameras, configure the `cmd` array pointing to your local `V380Decoder` `.csproj` (set `CAMHUB_V380_CSPROJ` in `.env`) with unique `--http-port` (`8080`, `8081`, …) and `--rtsp-port` (`8554`, `8555`, …) per camera.
+
+---
+
+### Step 4: Launch CamHUB & Complete Initial Admin Setup
+
+1. **Start the server:**
+   ```powershell
+   python server.py --port 3000
+   ```
+   *(On Windows, you can also double-click [`scripts/start_server.bat`](scripts/start_server.bat).)*
+
+2. **Open the dashboard in your browser:**
+   ```text
+   http://127.0.0.1:3000
+   ```
+
+3. **Sign in & complete one-time setup:**
+   - On first launch, CamHUB creates a host-only bootstrap token at `config/auth_bootstrap.token`.
+   - Copy that token into the **Initial CamHUB Admin Setup** dialog in the browser and create your **Admin** password (and optional **Viewer** read-only password).
+
+4. **Start your cameras:**
+   - Click **"Run all"** in the top toolbar to start all configured camera adapters/decoders automatically.
+
+---
+
+### Step 5 (Optional): Remote HTTPS Access with Ngrok
+
+Access your dashboard and all live feeds from your phone outside your LAN over a single HTTPS URL:
+
+```powershell
+# PowerShell launcher (auto-detects or starts CamHUB on port 3000, then starts ngrok)
+.\scripts\start_ngrok.ps1 -Port 3000
+```
+
+Or double-click [`start_ngrok.bat`](start_ngrok.bat) in the project root. See [`docs/NGROK_SETUP.md`](docs/NGROK_SETUP.md) for Ngrok authtoken setup and `--basic-auth` tips.
+
+---
+
+### Step 6 (Optional): Telegram Alert Notifications
+
+1. Create a bot via `@BotFather` and find your Chat ID.
+2. Set `CAMHUB_TELEGRAM_BOT_TOKEN` and `CAMHUB_TELEGRAM_CHAT_ID` in `.env`.
+3. Set `"notifications": { "telegram": { "enabled": true } }` in `config/services_config.json`.
+4. Use the **Telegram Bot** test modal under the **Notifications** tab (`7`) to send a live verification message.
+
+---
+
+## Keyboard Shortcuts
+
+| Key | Action |
+|---|---|
+| `1` – `8` | Switch tabs (`Live View`, `Dashboard`, `Playback`, `Events & AI`, `Storage`, `Diagnostics`, `Notifications`, `Setup`) *(when PTZ panel is closed)* |
+| `Ctrl+K` / `Cmd+K` | Open Quick Search & Command Palette |
+| `F` | Toggle Fullscreen in Live View |
+| `+` / `−` / `0` | Digital Zoom In / Out / Reset (or Optical PTZ Zoom when PTZ panel is open) |
+| `↑` `↓` `←` `→` | Pan / Tilt camera *(Admin only, Live View, PTZ panel open on a PTZ-supported camera)* |
+| `Space` | Emergency PTZ Stop *(when PTZ panel is active)* |
+| `1` – `5` | Go to PTZ Preset 1–5 *(when PTZ panel is active)* |
+| `T` | Toggle Dark / Light theme |
+| `N` | Open Camera Settings (Admin) or Setup tab (Viewer) |
+
+---
+
+## Running the Test Suite
+
+CamHUB ships with automated backend, frontend, and launcher test suites:
+
+```powershell
+# Backend Python tests (152 unit & integration tests)
+python -B -m unittest discover -s tests -v
+
+# Frontend syntax & behavior tests (Node.js)
+node --check web/app.js
+node --test tests/web_app.test.cjs
+
+# Ngrok launcher & YAML validation tests (PowerShell)
+powershell -NoProfile -ExecutionPolicy Bypass -File tests/test_ngrok_launcher.ps1
+```
+
+---
+
+## Documentation & Project Layout
+
+| Path | Purpose |
+|---|---|
+| [`server.py`](server.py) | Central HTTP server, static UI host (`web/`), reverse proxy, and REST API |
+| [`core/`](core/) | Backend services (`auth_manager`, `health_monitor`, `auto_recovery`, `okam_adapter`, `ptz_service`, `motion_detector`, `ai_detector`, `recording_manager`, `storage_manager`, `notification_center`, `diagnostics_service`) |
+| [`web/`](web/) | Single-page dashboard (`index.html`, `app.js`, `styles.css`) |
+| [`config/services_config.example.json`](config/services_config.example.json) | Safe template configuration with `${ENV_VAR}` placeholders |
+| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Module breakdown and directory structure |
+| [`docs/AI_OBJECT_DETECTION.md`](docs/AI_OBJECT_DETECTION.md) | Edge AI model setup (`models/yolov5n.onnx`), DirectML & CPU inference |
+| [`docs/STORAGE_MANAGEMENT.md`](docs/STORAGE_MANAGEMENT.md) | Retention policy, disk forecasting, and active playback locks |
+| [`docs/DIAGNOSTICS_AND_REPORTING.md`](docs/DIAGNOSTICS_AND_REPORTING.md) | Health telemetry and ZIP bundle export specification |
+| [`docs/NGROK_SETUP.md`](docs/NGROK_SETUP.md) | Step-by-step remote HTTPS access guide |
+| [`docs/SECURITY_AUDIT_AND_THREAT_MODEL.md`](docs/SECURITY_AUDIT_AND_THREAT_MODEL.md) | Threat model, RBAC, and credential redaction design |
