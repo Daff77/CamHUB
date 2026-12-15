@@ -171,11 +171,11 @@ CamHUB includes [`core/okam_adapter.py`](core/okam_adapter.py), which works as a
 
 | Brand / Device | Typical RTSP Path |
 |---|---|
-| **Hikvision** | `rtsp://USER:PASS@IP:554/Streaming/Channels/101` (main) / `102` (sub) |
-| **Dahua / Amcrest** | `rtsp://USER:PASS@IP:554/cam/realmonitor?channel=1&subtype=0` |
-| **TP-Link Tapo** | `rtsp://USER:PASS@IP:554/stream1` (HD) / `stream2` (SD) |
-| **Reolink** | `rtsp://USER:PASS@IP:554/h264Preview_01_main` |
-| **O-Kam / VStarcam** | `rtsp://USER:PASS@IP:10554/tcp/av0_0` (or `10555/tcp/av0_0`) |
+| **Hikvision** | `rtsp://USER:<PASSWORD>@IP:554/Streaming/Channels/101` (main) / `102` (sub) |
+| **Dahua / Amcrest** | `rtsp://USER:<PASSWORD>@IP:554/cam/realmonitor?channel=1&subtype=0` |
+| **TP-Link Tapo** | `rtsp://USER:<PASSWORD>@IP:554/stream1` (HD) / `stream2` (SD) |
+| **Reolink** | `rtsp://USER:<PASSWORD>@IP:554/h264Preview_01_main` |
+| **O-Kam / VStarcam** | `rtsp://USER:<PASSWORD>@IP:10554/tcp/av0_0` (or `10555/tcp/av0_0`) |
 
 > **Tip:** If your camera password contains special characters like `@`, `#`, or `:`, URL-encode them (e.g. `@` → `%40`) inside the RTSP URL, or verify the URL first with `ffplay "rtsp://..."`.
 
