@@ -1,19 +1,24 @@
 <div align="center">
 
-# CamHUB — Local-First Multi-Camera Command Center
+# CamHUB
 
-**Unified live monitoring, ONVIF PTZ control, local Edge AI detection, MP4 NVR recording, and self-healing supervision for mixed-brand IP cameras — 100% on your own LAN.**
+**Monitor IP cameras from different brands, control PTZ, and review local recordings in one browser dashboard.**
 
 ![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=for-the-badge&logo=python&logoColor=white)
 ![Edge AI](https://img.shields.io/badge/Edge%20AI-ONNX%20%7C%20DirectML-00A4EF?style=for-the-badge)
 ![ONVIF](https://img.shields.io/badge/PTZ-ONVIF%20Profile%20S-3BE8B0?style=for-the-badge)
 ![Privacy](https://img.shields.io/badge/Zero%20Cloud-LAN%20First-6AA9E8?style=for-the-badge)
 
-<br />
+[Set up your cameras](#how-to-set-up-camhub-with-your-own-cctv) · [Explore features](#featured-capabilities) · [Keyboard shortcuts](#keyboard-shortcuts)
 
-<img src="docs/assets/camhub-banner.png" alt="CamHUB Command Center UI Preview" width="900" />
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/dashboard-dark.png">
+  <img src="docs/assets/dashboard.png" alt="CamHUB dashboard showing five camera tiles, camera health, host resource usage, and stream throughput" width="100%">
+</picture>
 
-*CamHUB Command Center — Multi-camera live view, Edge AI bounding boxes, ONVIF PTZ control, and real-time FPS telemetry.*
+*Captured from the CamHUB dashboard with sample camera names and metrics. Video feeds are hidden for privacy.*
+
+[Light mode](docs/assets/dashboard.png) · [Dark mode](docs/assets/dashboard-dark.png)
 
 </div>
 
